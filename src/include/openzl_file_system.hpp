@@ -22,8 +22,8 @@
 
 namespace duckdb {
 
-// How a file opened for WRITING through openzl:// is compressed when it is closed (taken from the openzl_* settings when
-// the file is opened).
+// How a file opened for WRITING through openzl:// is compressed when it is closed (taken from the openzl_* settings
+// when the file is opened).
 struct OpenzlWriteSettings {
 	int compression_level = 9;
 	size_t max_compress_bytes = openzl_bridge::kDefaultMaxCompressBytes;
@@ -45,8 +45,8 @@ public:
 	std::shared_ptr<const string> data;
 	idx_t position = 0;
 
-	// Write mode only (null for read handles): the file's uncompressed bytes so far, the archive's real path, and how to
-	// compress them on Close().
+	// Write mode only (null for read handles): the file's uncompressed bytes so far, the archive's real path, and how
+	// to compress them on Close().
 	std::shared_ptr<string> write_buffer;
 	string real_path;
 	OpenzlWriteSettings write_settings;
@@ -70,8 +70,8 @@ public:
 
 	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
-	// Writing: a file opened for writing is buffered in memory and OpenZL-compressed on Close() (so DuckLake, COPY ... TO
-	// 'openzl://...' etc. can write straight into archives). The bytes must be canonical parquet unless the
+	// Writing: a file opened for writing is buffered in memory and OpenZL-compressed on Close() (so DuckLake, COPY ...
+	// TO 'openzl://...' etc. can write straight into archives). The bytes must be canonical parquet unless the
 	// openzl_profile setting is 'serial'.
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override;

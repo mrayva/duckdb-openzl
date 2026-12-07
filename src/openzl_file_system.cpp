@@ -134,7 +134,8 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		}
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_parquet_chunk_bytes", v) && !v.IsNull()) {
 			auto bytes = v.GetValue<int64_t>();
-			s.graph.parquet_chunk_bytes = bytes < 0 ? openzl_bridge::kAutoParquetChunkBytes : static_cast<size_t>(bytes);
+			s.graph.parquet_chunk_bytes =
+			    bytes < 0 ? openzl_bridge::kAutoParquetChunkBytes : static_cast<size_t>(bytes);
 		}
 		return std::move(handle);
 	}
@@ -188,9 +189,10 @@ void OpenzlFileHandle::Close() {
 		}
 	} catch (const openzl_bridge::Error &e) {
 		std::remove(tmp_path.c_str());
-		throw IOException("OpenzlFileSystem: cannot write \"%s\": %s (files written through openzl:// must be canonical "
-		                  "parquet -- uncompressed, plain-encoded, no dictionary -- unless SET openzl_profile = 'serial')",
-		                  GetPath(), e.what());
+		throw IOException(
+		    "OpenzlFileSystem: cannot write \"%s\": %s (files written through openzl:// must be canonical "
+		    "parquet -- uncompressed, plain-encoded, no dictionary -- unless SET openzl_profile = 'serial')",
+		    GetPath(), e.what());
 	}
 	write_buffer.reset();
 	if (std::rename(tmp_path.c_str(), real_path.c_str()) != 0) {
@@ -312,9 +314,10 @@ bool OpenzlFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 	string archive_path = StripScheme(filename);
 	idx_t chunk = 0;
 	if (SplitChunkSuffix(archive_path, archive_path, chunk)) {
-		throw IOException("OpenzlFileSystem: cannot remove \"%s\": it is one chunk of a multi-chunk archive; remove the "
-		                  "whole archive instead",
-		                  filename);
+		throw IOException(
+		    "OpenzlFileSystem: cannot remove \"%s\": it is one chunk of a multi-chunk archive; remove the "
+		    "whole archive instead",
+		    filename);
 	}
 	return std::remove(archive_path.c_str()) == 0;
 }
