@@ -64,7 +64,7 @@ set(OPENZL_INSTALL
 # OpenZL's own zstd headers so they win.
 include_directories(BEFORE third_party/openzl/deps/zstd/lib)
 
-# Local patch to the vendored OpenZL (we can't push to facebook/openzl, and a
+# Local patch to the vendored OpenZL (we can't push to meta/openzl, and a
 # commit inside the submodule wouldn't exist on any remote a fresh clone could
 # fetch): fixes the parquet lexer's token-scratch overallocation that crashed
 # any multi-GB input -- see patches/openzl-parquet-token-bound.patch and the

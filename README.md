@@ -1,6 +1,6 @@
 # duckdb-openzl
 
-A DuckDB extension bridging [OpenZL](https://github.com/facebook/openzl) (Meta's
+A DuckDB extension bridging [OpenZL](https://github.com/meta/openzl) (Meta's
 format-aware compression framework) into SQL, for compressing/decompressing
 Parquet files.
 
