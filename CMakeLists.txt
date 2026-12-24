@@ -64,10 +64,10 @@ set(OPENZL_INSTALL
 # OpenZL's own zstd headers so they win.
 include_directories(BEFORE third_party/openzl/deps/zstd/lib)
 
-# Local patch to the vendored OpenZL (we can't push to meta/openzl, and a
-# commit inside the submodule wouldn't exist on any remote a fresh clone could
-# fetch): fixes the parquet lexer's token-scratch overallocation that crashed
-# any multi-GB input -- see patches/openzl-parquet-token-bound.patch and the
+# Local patch to the vendored OpenZL (we can't push to meta/openzl, and a commit
+# inside the submodule wouldn't exist on any remote a fresh clone could fetch):
+# fixes the parquet lexer's token-scratch overallocation that crashed any
+# multi-GB input -- see patches/openzl-parquet-token-bound.patch and the
 # README's "Known limitations". Applied idempotently at configure time: `git
 # apply --check --reverse` succeeds only if it's already applied.
 set(OPENZL_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openzl)
