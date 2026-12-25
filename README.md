@@ -601,7 +601,7 @@ Every reader of such a DuckLake needs this extension loaded, and DuckLake itself
 
 ```sh
 git submodule update --init --recursive
-make set_duckdb_version DUCKDB_GIT_VERSION=v1.5.5   # match your target DuckDB
+make set_duckdb_version DUCKDB_GIT_VERSION=v1.5.6   # match your target DuckDB
 make
 ```
 
