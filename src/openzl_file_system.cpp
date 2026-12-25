@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include <atomic>
+#include <list>
 #include <mutex>
 #include <unordered_map>
 #ifdef _WIN32
@@ -14,6 +15,7 @@
 #endif
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 
@@ -30,18 +32,53 @@ constexpr size_t BUFFER_SCHEME_LEN = 16; // strlen("openzl-buffer://")
 } // namespace
 
 OpenzlFileHandle::OpenzlFileHandle(FileSystem &file_system, string path, FileOpenFlags flags,
-                                   std::shared_ptr<const string> decompressed_bytes)
-    : FileHandle(file_system, std::move(path), flags), data(std::move(decompressed_bytes)) {
+                                   std::shared_ptr<OpenzlChunkData> chunk_p)
+    : FileHandle(file_system, std::move(path), flags), chunk(std::move(chunk_p)) {
 }
 
 namespace {
-// One decompressed buffer per archive, shared by every concurrently-open
-// handle on it. Entries are weak: the buffer lives exactly as long as some
-// handle (or scan) holds it, then is freed -- there's no cross-query cache.
-// Keyed by the archive's size+mtime too, so a rewritten archive is never
-// served from a stale buffer that an old handle happens to still hold.
+std::atomic<uint64_t> g_decompressed_chunks {0};
+
+// Cross-query cache: strong references to the most recently decompressed chunks, up to a byte budget
+// (openzl_cache_bytes; 0 = off). Without it a chunk lives only while some handle holds it.
+struct ChunkLru {
+	std::mutex lock;
+	uint64_t budget = 0;
+	uint64_t bytes = 0;
+	std::list<std::shared_ptr<OpenzlChunkData>> order; // front = most recent
+};
+ChunkLru &Lru() {
+	static ChunkLru lru;
+	return lru;
+}
+void LruTrim(ChunkLru &lru) {
+	while (lru.bytes > lru.budget && !lru.order.empty()) {
+		auto &victim = lru.order.back();
+		lru.bytes -= victim->data ? victim->data->size() : 0;
+		lru.order.pop_back();
+	}
+}
+void LruTouch(const std::shared_ptr<OpenzlChunkData> &chunk) {
+	auto &lru = Lru();
+	std::lock_guard<std::mutex> guard(lru.lock);
+	if (lru.budget == 0 || !chunk->data) {
+		return;
+	}
+	for (auto it = lru.order.begin(); it != lru.order.end(); ++it) {
+		if (it->get() == chunk.get()) {
+			lru.order.splice(lru.order.begin(), lru.order, it);
+			return;
+		}
+	}
+	lru.order.push_front(chunk);
+	lru.bytes += chunk->data->size();
+	LruTrim(lru);
+}
+
+// One shared OpenzlChunkData per archive chunk, while any handle (or the LRU) holds it. Keyed by the
+// archive's size + mtime too, so a rewritten archive is never served from stale state.
 struct ArchiveCacheEntry {
-	std::weak_ptr<const string> data;
+	std::weak_ptr<OpenzlChunkData> chunk;
 	int64_t size = -1;
 	int64_t mtime = -1;
 };
@@ -53,23 +90,73 @@ std::unordered_map<string, ArchiveCacheEntry> &ArchiveCache() {
 	static std::unordered_map<string, ArchiveCacheEntry> cache;
 	return cache;
 }
-bool StatArchive(const string &path, int64_t &size, int64_t &mtime) {
-#ifdef _WIN32
-	struct _stat64 st;
-	if (_stat64(path.c_str(), &st) != 0) {
-		return false;
-	}
-#else
-	struct stat st;
-	if (stat(path.c_str(), &st) != 0) {
-		return false;
-	}
-#endif
-	size = static_cast<int64_t>(st.st_size);
-	mtime = static_cast<int64_t>(st.st_mtime);
-	return true;
-}
 } // namespace
+
+uint64_t OpenzlDecompressedChunks() {
+	return g_decompressed_chunks.load();
+}
+
+void OpenzlSetCacheBytes(uint64_t bytes) {
+	auto &lru = Lru();
+	std::lock_guard<std::mutex> guard(lru.lock);
+	lru.budget = bytes;
+	LruTrim(lru);
+}
+
+const string &OpenzlChunkData::Data() {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!data) {
+		string frame(frame_length, '\0');
+		if (frame_length) {
+			src->Read(&frame[0], frame_length, frame_offset);
+		}
+		try {
+			data = std::make_shared<const string>(openzl_bridge::DecompressFrame(frame, label));
+		} catch (const openzl_bridge::Error &e) {
+			throw IOException("OpenzlFileSystem: %s", e.what());
+		}
+		g_decompressed_chunks++;
+		src.reset();
+		if (raw_size && raw_size != data->size()) {
+			throw IOException("OpenzlFileSystem: %s decompressed to %llu bytes, but its index says %llu", label,
+			                  (unsigned long long)data->size(), (unsigned long long)raw_size);
+		}
+		raw_size = data->size();
+	}
+	return *data;
+}
+
+uint64_t OpenzlChunkData::Size() {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (raw_size) {
+			return raw_size;
+		}
+	}
+	return Data().size();
+}
+
+void OpenzlFileHandle::ReadAt(char *out, uint64_t n, uint64_t location) {
+	if (write_buffer) {
+		if (location + n > write_buffer->size()) {
+			throw IOException("OpenzlFileSystem: attempted to read past the end of \"%s\"", GetPath());
+		}
+		memcpy(out, write_buffer->data() + location, n);
+		return;
+	}
+	const uint64_t size = chunk->Size();
+	if (location + n > size) {
+		throw IOException("OpenzlFileSystem: attempted to read past the end of decompressed archive \"%s\"", GetPath());
+	}
+	const uint64_t footer_start = size - chunk->footer.size();
+	if (!chunk->footer.empty() && location >= footer_start) {
+		memcpy(out, chunk->footer.data() + (location - footer_start), n); // metadata: no decompression
+		return;
+	}
+	auto &bytes = chunk->Data();
+	memcpy(out, bytes.data() + location, n);
+	LruTouch(chunk);
+}
 
 string OpenzlFileSystem::StripScheme(const string &fpath) {
 	return fpath.substr(SCHEME_LEN);
@@ -115,6 +202,11 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		auto handle = make_uniq<OpenzlFileHandle>(*this, path, flags, nullptr);
 		handle->write_buffer = std::make_shared<string>();
 		handle->real_path = real_path;
+		// Local: compress into a sibling temp file and rename it into place on Close, so a reader never sees
+		// a half-written archive. Remote stores (s3://, ...) publish an object only when its upload completes.
+		handle->dest_path = FileSystem::IsRemoteFile(real_path) ? real_path : real_path + ".openzl_tmp";
+		handle->dest = parent.OpenFile(handle->dest_path,
+		                               FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW, opener);
 		auto &s = handle->write_settings;
 		Value v;
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_compression_level", v) && !v.IsNull()) {
@@ -132,6 +224,9 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_permissive_compression", v) && !v.IsNull()) {
 			s.graph.permissive = v.GetValue<bool>() ? 1 : 0;
 		}
+		if (FileOpener::TryGetCurrentSetting(opener, "openzl_container_version", v) && !v.IsNull()) {
+			s.container_version = static_cast<int>(v.GetValue<int64_t>());
+		}
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_parquet_chunk_bytes", v) && !v.IsNull()) {
 			auto bytes = v.GetValue<int64_t>();
 			s.graph.parquet_chunk_bytes =
@@ -139,23 +234,73 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		}
 		return std::move(handle);
 	}
-	int64_t size = -1, mtime = -1;
-	StatArchive(archive_path, size, mtime);
+	unique_ptr<FileHandle> src;
+	try {
+		src = parent.OpenFile(archive_path, FileFlags::FILE_FLAGS_READ, opener);
+	} catch (std::exception &e) {
+		ErrorData err(e);
+		throw IOException("OpenzlFileSystem: openzl_bridge: input file not found: %s (%s)", archive_path,
+		                  err.RawMessage());
+	}
+	const auto size = static_cast<int64_t>(src->GetFileSize());
+	const auto mtime = parent.GetLastModifiedTime(*src).value;
 
-	// Held across the decompression on purpose: when DuckDB opens one handle
-	// per scan thread at once, the first decompresses and the rest wait and
-	// then share its buffer, instead of every thread decompressing its own.
 	std::lock_guard<std::mutex> lock(ArchiveCacheMutex());
 	auto &entry = ArchiveCache()[real_path];
-	std::shared_ptr<const string> data = entry.data.lock();
+	std::shared_ptr<OpenzlChunkData> data = entry.chunk.lock();
 	if (!data || entry.size != size || entry.mtime != mtime) {
+		auto read = [&](uint64_t offset, uint64_t length) {
+			string buf(length, '\0');
+			if (length) {
+				src->Read(&buf[0], length, offset);
+			}
+			return buf;
+		};
+		data = std::make_shared<OpenzlChunkData>();
 		try {
-			data = std::make_shared<const string>(is_chunk ? openzl_bridge::DecompressChunkToBuffer(archive_path, chunk)
-			                                               : openzl_bridge::DecompressToBuffer(archive_path));
+			std::vector<openzl_bridge::ChunkRange> ranges;
+			const bool chunked =
+			    openzl_bridge::ReadContainerIndex(static_cast<uint64_t>(size), read, ranges, archive_path);
+			data->label = archive_path;
+			if (chunked && !is_chunk && ranges.size() == 1) {
+				is_chunk = true; // a single-chunk (version 2) container reads as a plain file
+				chunk = 0;
+			}
+			if (is_chunk) {
+				if (!chunked) {
+					throw openzl_bridge::Error("openzl_bridge: not a chunked archive: " + archive_path);
+				}
+				if (chunk >= ranges.size()) {
+					throw openzl_bridge::Error("openzl_bridge: chunk " + std::to_string(chunk) +
+					                           " out of range (archive has " + std::to_string(ranges.size()) +
+					                           ") : " + archive_path);
+				}
+				auto &r = ranges[chunk];
+				data->frame_offset = r.offset;
+				data->frame_length = r.length;
+				data->raw_size = r.raw_size;
+				if (r.footer_length) {
+					data->footer = read(r.footer_offset, r.footer_length);
+				}
+				if (ranges.size() > 1) {
+					data->label = "chunk " + std::to_string(chunk) + " of " + archive_path;
+				}
+			} else {
+				if (chunked) {
+					throw openzl_bridge::Error(
+					    "openzl_bridge: " + archive_path + " is a chunked archive (" + std::to_string(ranges.size()) +
+					    " independent parquet chunks), which can't be a single parquet file. Read it with "
+					    "read_openzl(), or write it out with COPY (SELECT * FROM read_openzl('...')) TO "
+					    "'out.parquet'.");
+				}
+				data->frame_offset = 0;
+				data->frame_length = static_cast<uint64_t>(size);
+			}
 		} catch (const openzl_bridge::Error &e) {
 			throw IOException("OpenzlFileSystem: %s", e.what());
 		}
-		entry.data = data;
+		data->src = std::move(src);
+		entry.chunk = data;
 		entry.size = size;
 		entry.mtime = mtime;
 	}
@@ -167,12 +312,26 @@ void OpenzlFileHandle::Close() {
 		return;
 	}
 	closed = true;
-	// Compress next to the destination and rename into place, so a reader never sees a half-written archive.
-	const string tmp_path = real_path + ".openzl_tmp";
+	auto &fs = file_system.Cast<OpenzlFileSystem>();
+	auto drop_dest = [&]() {
+		if (dest) {
+			try {
+				dest->Close();
+			} catch (...) {
+			}
+			dest.reset();
+		}
+		try {
+			fs.parent.TryRemoveFile(dest_path);
+		} catch (...) {
+		}
+	};
+	string compressed;
 	try {
 		try {
-			openzl_bridge::CompressParquetBytes(*write_buffer, tmp_path, string(), write_settings.compression_level,
-			                                    write_settings.max_compress_bytes, write_settings.graph);
+			compressed =
+			    openzl_bridge::CompressParquetBytesToString(*write_buffer, string(), write_settings.compression_level,
+			                                                write_settings.max_compress_bytes, write_settings.graph);
 		} catch (const openzl_bridge::Error &) {
 			// Hosts write some small side files that are not canonical parquet (DuckLake's delete files): store those
 			// with the generic graph rather than failing the write. A LARGE non-canonical file is still an error --
@@ -184,40 +343,69 @@ void OpenzlFileHandle::Close() {
 			auto generic = write_settings.graph;
 			generic.profile = "serial";
 			generic.parquet_chunk_bytes = 0;
-			openzl_bridge::CompressParquetBytes(*write_buffer, tmp_path, string(), write_settings.compression_level,
-			                                    write_settings.max_compress_bytes, generic);
+			compressed = openzl_bridge::CompressParquetBytesToString(
+			    *write_buffer, string(), write_settings.compression_level, write_settings.max_compress_bytes, generic);
 		}
 	} catch (const openzl_bridge::Error &e) {
-		std::remove(tmp_path.c_str());
+		drop_dest();
 		throw IOException(
 		    "OpenzlFileSystem: cannot write \"%s\": %s (files written through openzl:// must be canonical "
 		    "parquet -- uncompressed, plain-encoded, no dictionary -- unless SET openzl_profile = 'serial')",
 		    GetPath(), e.what());
 	}
+	if (write_settings.container_version == 2) {
+		// A single-chunk version-2 container: the parquet footer stays readable without decompressing (DuckLake
+		// and read_parquet read footers far more often than data). Non-parquet side files stay plain frames.
+		auto footer = openzl_bridge::ParquetFooter(*write_buffer);
+		if (!footer.empty()) {
+			struct StringSink : openzl_bridge::ByteSink {
+				explicit StringSink(string &out) : out(out) {
+				}
+				void Write(const char *data, size_t n) override {
+					out.append(data, n);
+				}
+				void Close() override {
+				}
+				void Abort() override {
+				}
+				string &out;
+			};
+			string container;
+			openzl_bridge::ChunkedArchiveWriter writer(GetPath(), [&container]() {
+				return std::unique_ptr<openzl_bridge::ByteSink>(new StringSink(container));
+			});
+			writer.SetContainerVersion(2);
+			writer.Append(compressed, write_buffer->size(), footer);
+			writer.Finish();
+			compressed = std::move(container);
+		}
+	}
 	write_buffer.reset();
-	if (std::rename(tmp_path.c_str(), real_path.c_str()) != 0) {
-		std::remove(tmp_path.c_str());
-		throw IOException("OpenzlFileSystem: cannot move the finished archive into place at \"%s\"", real_path);
+	try {
+		dest->Write(&compressed[0], compressed.size());
+		dest->Sync();
+		dest->Close();
+		dest.reset();
+		if (dest_path != real_path) {
+			fs.parent.MoveFile(dest_path, real_path);
+		}
+	} catch (std::exception &e) {
+		drop_dest();
+		throw IOException("OpenzlFileSystem: cannot write the finished archive to \"%s\": %s", real_path, e.what());
 	}
 }
 
 void OpenzlFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
-	auto &h = handle.Cast<OpenzlFileHandle>();
-	auto &bytes = h.Bytes();
-	if (location + nr_bytes > bytes.size()) {
-		throw IOException("OpenzlFileSystem: attempted to read past the end of decompressed archive \"%s\"",
-		                  handle.GetPath());
-	}
-	memcpy(buffer, bytes.data() + location, static_cast<size_t>(nr_bytes));
+	handle.Cast<OpenzlFileHandle>().ReadAt(static_cast<char *>(buffer), static_cast<uint64_t>(nr_bytes), location);
 }
 
 int64_t OpenzlFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes) {
 	auto &h = handle.Cast<OpenzlFileHandle>();
-	auto &bytes = h.Bytes();
-	idx_t remaining = bytes.size() > h.position ? bytes.size() - h.position : 0;
+	const uint64_t size = h.Size();
+	idx_t remaining = size > h.position ? size - h.position : 0;
 	idx_t to_read = std::min<idx_t>(remaining, static_cast<idx_t>(nr_bytes));
 	if (to_read > 0) {
-		memcpy(buffer, bytes.data() + h.position, to_read);
+		h.ReadAt(static_cast<char *>(buffer), to_read, h.position);
 		h.position += to_read;
 	}
 	return static_cast<int64_t>(to_read);
@@ -249,32 +437,30 @@ void OpenzlFileSystem::Truncate(FileHandle &handle, int64_t new_size) {
 	h.write_buffer->resize(static_cast<size_t>(new_size));
 }
 
-namespace {
-FileSystem &LocalFs() {
-	static auto fs = FileSystem::CreateLocal();
-	return *fs;
-}
-} // namespace
-
 void OpenzlFileSystem::CreateDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	LocalFs().CreateDirectory(StripScheme(directory), opener);
+	parent.CreateDirectory(StripScheme(directory), opener);
 }
 
 bool OpenzlFileSystem::DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) {
-	return CanHandleFile(directory) && LocalFs().DirectoryExists(StripScheme(directory), opener);
+	return CanHandleFile(directory) && parent.DirectoryExists(StripScheme(directory), opener);
 }
 
 void OpenzlFileSystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	LocalFs().RemoveDirectory(StripScheme(directory), opener);
+	parent.RemoveDirectory(StripScheme(directory), opener);
 }
 
 void OpenzlFileSystem::MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener) {
-	LocalFs().MoveFile(CanHandleFile(source) ? StripScheme(source) : source,
-	                   CanHandleFile(target) ? StripScheme(target) : target, opener);
+	parent.MoveFile(CanHandleFile(source) ? StripScheme(source) : source,
+	                CanHandleFile(target) ? StripScheme(target) : target, opener);
+}
+
+bool OpenzlFileSystem::ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
+                                 FileOpener *opener) {
+	return parent.ListFiles(StripScheme(directory), callback, opener);
 }
 
 int64_t OpenzlFileSystem::GetFileSize(FileHandle &handle) {
-	return static_cast<int64_t>(handle.Cast<OpenzlFileHandle>().Bytes().size());
+	return static_cast<int64_t>(handle.Cast<OpenzlFileHandle>().Size());
 }
 
 timestamp_t OpenzlFileSystem::GetLastModifiedTime(FileHandle &handle) {
@@ -304,7 +490,7 @@ bool OpenzlFileSystem::FileExists(const string &filename, optional_ptr<FileOpene
 	idx_t chunk = 0;
 	SplitChunkSuffix(StripScheme(filename), archive_path, chunk);
 	// A directory also opens fine as an ifstream on Linux, so check for a regular file explicitly.
-	return LocalFs().FileExists(archive_path, opener);
+	return parent.FileExists(archive_path, opener);
 }
 
 bool OpenzlFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
@@ -319,7 +505,7 @@ bool OpenzlFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 		    "whole archive instead",
 		    filename);
 	}
-	return std::remove(archive_path.c_str()) == 0;
+	return parent.TryRemoveFile(archive_path, opener);
 }
 
 void OpenzlFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
@@ -329,30 +515,64 @@ void OpenzlFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpene
 }
 
 vector<OpenFileInfo> OpenzlFileSystem::Glob(const string &path, FileOpener *opener) {
-	// openzl:// paths name one archive each -- no glob patterns supported.
-	// read_parquet() calls Glob() to expand its input before opening files: a
-	// plain archive expands to itself, a multi-chunk archive to one
-	// "<path>#chunk=N" per chunk (each decompressed independently on open, so
-	// memory is bounded by the chunk size, not the table size).
+	// read_parquet() calls Glob() to expand its input before opening files. The archive part may itself be a
+	// glob (openzl://dir/*.zl, openzl://s3://bucket/*.zl), expanded by DuckDB's own file system; then every
+	// plain archive expands to itself and every multi-chunk archive to one "<path>#chunk=N" per chunk (each
+	// decompressed independently on open, so memory is bounded by the chunk size, not the table size).
 	string archive_path = StripScheme(path);
 	idx_t chunk = 0;
 	if (SplitChunkSuffix(archive_path, archive_path, chunk)) {
 		return {OpenFileInfo(path)};
 	}
-	try {
-		std::vector<openzl_bridge::ChunkRange> ranges;
-		if (std::ifstream(archive_path, std::ios::binary).good() &&
-		    openzl_bridge::ReadContainerIndex(archive_path, ranges)) {
-			vector<OpenFileInfo> result;
-			for (idx_t i = 0; i < ranges.size(); i++) {
-				result.emplace_back(path + "#chunk=" + std::to_string(i));
-			}
-			return result;
+	vector<string> archives;
+	if (FileSystem::HasGlob(archive_path)) {
+		for (auto &f : parent.Glob(archive_path, opener)) {
+			archives.push_back(f.path);
 		}
-	} catch (const openzl_bridge::Error &e) {
-		throw IOException("OpenzlFileSystem: %s", e.what());
+	} else {
+		archives.push_back(archive_path);
 	}
-	return {OpenFileInfo(path)};
+	vector<OpenFileInfo> result;
+	for (auto &archive : archives) {
+		const string zl_path = SCHEME + archive;
+		std::vector<openzl_bridge::ChunkRange> ranges;
+		bool chunked = false;
+		if (parent.FileExists(archive, opener)) {
+			auto src = parent.OpenFile(archive, FileFlags::FILE_FLAGS_READ, opener);
+			auto read = [&](uint64_t offset, uint64_t length) {
+				string buf(length, '\0');
+				if (length) {
+					src->Read(&buf[0], length, offset);
+				}
+				return buf;
+			};
+			try {
+				chunked = openzl_bridge::ReadContainerIndex(src->GetFileSize(), read, ranges, archive);
+			} catch (const openzl_bridge::Error &e) {
+				throw IOException("OpenzlFileSystem: %s", e.what());
+			}
+		}
+		// Tell the parquet reader each version-2 chunk's footer size: it then reads exactly the stored footer
+		// instead of prefetching a guessed tail (up to 256KB) that would reach into the compressed data.
+		auto with_footer = [](string p, const openzl_bridge::ChunkRange &r) {
+			OpenFileInfo info(std::move(p));
+			if (r.footer_length > 8) {
+				info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+				info.extended_info->options["footer_size"] = Value::UBIGINT(r.footer_length - 8);
+			}
+			return info;
+		};
+		if (chunked && ranges.size() > 1) {
+			for (idx_t i = 0; i < ranges.size(); i++) {
+				result.push_back(with_footer(zl_path + "#chunk=" + std::to_string(i), ranges[i]));
+			}
+		} else if (chunked) {
+			result.push_back(with_footer(zl_path, ranges[0]));
+		} else {
+			result.emplace_back(zl_path);
+		}
+	}
+	return result;
 }
 
 // ---- OpenzlBufferFileSystem: writable in-memory staging buffers ----

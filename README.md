@@ -9,9 +9,7 @@ This repository is based on https://github.com/duckdb/extension-template.
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
 > `main` stays on DuckDB 1.5.x (`v1.5.6`). API changes handled: `Identifier` for column and option names,
 > `Connection::Submit` + `QueryResultStream` instead of `SendQuery`, `BaseQueryResult::GetTypes()/GetNames()`. CI (format, tidy
-> and the extension build on every platform) passes. Known gap: `COPY ... (FORMAT OPENZL, ROW_GROUP_SIZE n)` no longer takes
-> effect -- DuckDB 2.0's binder consumes the option itself and the parquet writer ignores it -- so that test assertion is removed
-> until fixed.
+> and the extension build on every platform) passes.
 
 ## Status: native-linked
 
@@ -132,7 +130,7 @@ the canonical parquet that parquet's own writer produces is staged in an
 in-memory buffer, so nothing but the final `.zl` archive ever touches disk.
 Only the current chunk is held (see
 [Large tables](#large-tables-automatic-chunking)), so it's bounded by the
-chunk size (256MB by default), not the table size. `IN_MEMORY false` stages to
+chunk size (32MB by default), not the table size. `IN_MEMORY false` stages to
 a real temp file next to the destination (`<path>.openzl_staging.parquet`,
 cleaned up automatically) instead, streaming through the OS a row group at a
 time -- useful if you set a very large chunk size and want the staging data
@@ -525,7 +523,7 @@ column types vary per table, so they are not offered.
 ## Large tables: automatic chunking
 
 `COPY ... (FORMAT OPENZL)` bounds its memory by *chunk*, not table: once the
-staged canonical parquet reaches `openzl_chunk_size_bytes` (default 256MB, well under the 500MB limit) it
+staged canonical parquet reaches `openzl_chunk_size_bytes` (default 32MB, well under the 500MB limit) it
 compresses that chunk as its own OpenZL frame, drops the staging data, and
 starts the next. The chunks live in **one** `.zl` file (a small container: a
 magic, the frames, an index of offsets, a trailer). Peak compress RAM is
@@ -549,13 +547,13 @@ on demand (peak read RAM is ~2.3x the chunk size per concurrently scanned
 chunk, i.e. it scales with `threads`, not table size).
 
 ```sql
-SET openzl_chunk_size_bytes = 100000000;       -- default 256000000; 0 = never chunk
+SET openzl_chunk_size_bytes = 100000000;       -- default 32000000; 0 = never chunk
 COPY big TO 'big.zl' (FORMAT OPENZL);            -- uses the setting
 COPY big TO 'big.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 250000000);  -- per-COPY override
 SELECT openzl_chunk_count('big.zl');             -- 1 for a plain archive
 SET openzl_max_compress_bytes = 2000000000;      -- one-shot compress guard (default 500000000, upstream's limit; higher is unsupported)
 SET openzl_compression_level = 5;                -- default level (1-9, default 9) for any call that doesn't pass its own
-COPY big TO 'big.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 50000);  -- passed through to parquet's writer
+COPY big TO 'big.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 50000);  -- row groups of ~50000 rows
 ```
 
 `openzl_compression_level` is used by `openzl_compress`, `COPY ... FORMAT OPENZL`
@@ -563,7 +561,7 @@ and `openzl_train` whenever the call doesn't give its own level (an explicit
 `COMPRESSION_LEVEL` / `compression_level` always wins). Higher is not
 necessarily smaller: on one synthetic table level 1 gave 51.9MB and level 9
 gave 57.4MB, so it's worth measuring on your data. `ROW_GROUP_SIZE` and
-`ROW_GROUP_SIZE_BYTES` are forwarded to the parquet writer, which sets how
+`ROW_GROUP_SIZE_BYTES` size the parquet row groups, which sets how
 far a chunk can overshoot `CHUNK_SIZE_BYTES` and how much the writer buffers.
 
 Notes: chunk boundaries fall on parquet row-group boundaries, so a chunk can
@@ -573,6 +571,51 @@ cross-chunk redundancy, so ratios are marginally lower than one whole-table
 frame); `openzl_compress()` / `openzl_decompress()` operate on a single
 parquet file and don't chunk -- `openzl_decompress` on a chunked archive
 errors and points to `read_openzl` instead.
+
+## Reading like parquet: remote files, globs, metadata without decompression
+
+`openzl://` reads and writes through DuckDB's own file system, so it wraps any path DuckDB can open -- with
+`httpfs` loaded, `s3://`, `https://`, ... included -- and `read_openzl` takes what `read_parquet` takes:
+
+```sql
+SELECT * FROM read_openzl('s3://bucket/trades/*.zl');                         -- globs, remote
+SELECT * FROM read_openzl(['a.zl', 'https://host/b.zl']);                      -- lists
+SELECT * FROM read_openzl('lake/*/*.zl', hive_partitioning := true, filename := true);
+COPY t TO 's3://bucket/t.zl' (FORMAT OPENZL);                                  -- remote writes
+```
+
+Pass-through options: `hive_partitioning`, `filename`, `union_by_name`, `file_row_number`, `hive_types_autocast`,
+`binary_as_string`. For a chunked archive, `filename` names the chunk (`<archive>#chunk=N`). Reading one chunk of a remote
+archive fetches only the container's head, trailer and index (three small range reads) plus that chunk's bytes.
+
+**Container version 2** (the default since this release; `openzl_container_version` / `CONTAINER_VERSION 1` writes the
+earlier layout) keeps each chunk's parquet footer uncompressed in the archive and hands its size to DuckDB's parquet reader.
+DuckDB then plans from the metadata -- schema, row counts, row-group statistics -- without decompressing anything, and
+decompresses a chunk only when it reads that chunk's data pages. `openzl://` writes (DuckLake's data files) are
+single-chunk version-2 containers too. Measured on a 19.6M-row NBBO day (30 columns, 310MB archive, 4 threads):
+
+| Query | zstd parquet | version 1, 256MB chunks | version 2, 32MB chunks |
+|---|---|---|---|
+| `count(*)` | 0.04s | 1.31s | **0.08s** (0 chunks decompressed) |
+| `WHERE Symbol = 'AAPL'` (file sorted by symbol) | 0.04s | 1.33s | **0.10s** (2 of 78 chunks) |
+| `WHERE Time > '195500'` (every chunk qualifies) | 0.19s | 1.34s | 1.35s |
+| all 30 columns hashed | 1.1s | 3.4s | 2.7s |
+
+Smaller chunks are what let row-group statistics skip work and let scan threads decompress different chunks in parallel,
+so `openzl_chunk_size_bytes` now defaults to 32MB (was 256MB): +0.75% size on that table. `SELECT
+openzl_decompressed_chunks()` returns the process-wide count of chunk decompressions, to see what a query really touched.
+
+**Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
+(process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
+
+**Faster writes.** COPY ... (FORMAT OPENZL) compresses finished chunks on background threads while the next chunk is
+staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; each in flight holds ~4x the chunk size).
+The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet
+(`FILE_SIZE_BYTES` is approximate: files rotate on chunk boundaries, sized from the archive's compression ratio so far).
+
+What still differs from plain parquet: every reader needs this extension; reading any column of a chunk decompresses the
+whole chunk (compressing each column separately would allow column-only reads, measured at +2.8% size on NBBO, but needs a
+parquet-footer rewriter and is not implemented); and no engine besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 

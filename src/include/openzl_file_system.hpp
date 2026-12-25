@@ -28,37 +28,73 @@ struct OpenzlWriteSettings {
 	int compression_level = 9;
 	size_t max_compress_bytes = openzl_bridge::kDefaultMaxCompressBytes;
 	openzl_bridge::GraphOptions graph;
+	int container_version = openzl_bridge::kDefaultContainerVersion;
+};
+
+// One archive chunk (or a whole single-frame archive) as a readable parquet file, shared by every handle
+// open on it (DuckDB opens one per scan thread). Decompressed lazily: a container-version-2 chunk carries its
+// parquet footer, so DuckDB can read the metadata -- and skip the chunk entirely when its statistics rule it
+// out -- without paying for decompression.
+struct OpenzlChunkData {
+	std::mutex lock;
+	// Kept open until the chunk is decompressed (then released).
+	unique_ptr<FileHandle> src;
+	uint64_t frame_offset = 0;
+	uint64_t frame_length = 0;
+	// Decompressed size; 0 if unknown before decompression (container version 1 / single frame).
+	uint64_t raw_size = 0;
+	// The stored parquet tail (version 2), served for reads at offsets >= raw_size - footer.size().
+	string footer;
+	string label;
+	std::shared_ptr<const string> data;
+
+	uint64_t Size();
+	const string &Data();
 };
 
 class OpenzlFileHandle : public FileHandle {
 public:
-	OpenzlFileHandle(FileSystem &file_system, string path, FileOpenFlags flags,
-	                 std::shared_ptr<const string> decompressed_bytes);
+	OpenzlFileHandle(FileSystem &file_system, string path, FileOpenFlags flags, std::shared_ptr<OpenzlChunkData> chunk);
 
 	// Read handles: nothing to do. Write handles: OpenZL-compresses everything written and moves the archive into place
 	// (see OpenzlFileSystem::OpenFile). Throws if the bytes can't be compressed (e.g. non-canonical parquet).
 	void Close() override;
 
-	// Shared with every other open handle on the same archive (see
-	// OpenzlFileSystem::OpenFile): DuckDB opens one handle per scan thread,
-	// and a private copy per handle multiplied RAM by the thread count.
-	std::shared_ptr<const string> data;
+	// Read mode: the chunk this handle reads (shared, see OpenzlChunkData).
+	std::shared_ptr<OpenzlChunkData> chunk;
 	idx_t position = 0;
 
 	// Write mode only (null for read handles): the file's uncompressed bytes so far, the archive's real path, and how
 	// to compress them on Close().
 	std::shared_ptr<string> write_buffer;
 	string real_path;
+	// Write mode: the destination, opened through DuckDB's file layer at OpenFile time (when the FileOpener --
+	// e.g. S3 credentials -- is at hand). For a local path it is a sibling temp file renamed into place on Close.
+	unique_ptr<FileHandle> dest;
+	string dest_path;
 	OpenzlWriteSettings write_settings;
 	bool closed = false;
 
-	const string &Bytes() const {
-		return write_buffer ? *write_buffer : *data;
+	uint64_t Size() const {
+		return write_buffer ? write_buffer->size() : chunk->Size();
 	}
+	// Copies [location, location + n) of the (decompressed) file into `out`.
+	void ReadAt(char *out, uint64_t n, uint64_t location);
 };
+
+// Process-wide count of chunk decompressions (reads served by a stored footer or the cache don't count).
+uint64_t OpenzlDecompressedChunks();
+// Cross-query cache of decompressed chunks, most recently used kept, up to `bytes` (0 = off, the default).
+void OpenzlSetCacheBytes(uint64_t bytes);
 
 class OpenzlFileSystem : public FileSystem {
 public:
+	// `parent` is the database's own (virtual) file system: archives are read and written through it, so
+	// openzl:// wraps any path DuckDB can open -- local, s3://, https://, ...
+	explicit OpenzlFileSystem(FileSystem &parent) : parent(parent) {
+	}
+	FileSystem &parent;
+
 	std::string GetName() const override {
 		return "OpenzlFileSystem";
 	}
@@ -82,6 +118,8 @@ public:
 	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
 	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
 	void MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener = nullptr) override;
+	bool ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
+	               FileOpener *opener = nullptr) override;
 
 	int64_t GetFileSize(FileHandle &handle) override;
 	// The buffer is decompressed fresh whenever no handle is holding one, so

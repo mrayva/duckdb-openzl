@@ -2,7 +2,15 @@
 
 #include "openzl_extension.hpp"
 #include "openzl_bridge.hpp"
+#include <future>
+#include <deque>
+#include <thread>
 #include "openzl_file_system.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/opener_file_system.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "openzl_train_bridge.hpp"
 
 #include "duckdb.hpp"
@@ -221,11 +229,70 @@ inline void OpenzlChunkCountFun(DataChunk &args, ExpressionState &state, Vector 
 // the same mechanism extensions like httpfs use for "s3://"/"https://".
 // Each call re-decompresses (no cross-call caching), so repeated reads of
 // the same archive cost repeated decompression, not repeated disk I/O.
-static const DefaultTableMacro OpenzlReadMacro = {DEFAULT_SCHEMA,
-                                                  "read_openzl",
-                                                  {"path", nullptr},
-                                                  {{nullptr, nullptr}},
-                                                  R"(SELECT * FROM read_parquet('openzl://' || path))"};
+//
+// read_openzl takes one path or a list; each may be a glob (data/*.zl, s3://bucket/x/*.zl) and may be
+// remote. It forwards to read_parquet, with the read_parquet options below passed through. Implemented as a
+// bind_replace table function that rewrites itself to `SELECT * FROM read_parquet([...], ...)`.
+static const char *const kReadOpenzlPassThrough[] = {
+    "hive_partitioning", "filename", "union_by_name", "file_row_number", "hive_types_autocast", "binary_as_string"};
+
+static unique_ptr<TableRef> ReadOpenzlBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+	auto &arg = input.inputs[0];
+	if (arg.IsNull()) {
+		throw BinderException("read_openzl: path must not be NULL");
+	}
+	vector<string> paths;
+	if (arg.type().id() == LogicalTypeId::LIST) {
+		for (auto &v : ListValue::GetChildren(arg)) {
+			if (v.IsNull()) {
+				throw BinderException("read_openzl: paths must not be NULL");
+			}
+			paths.push_back(v.ToString());
+		}
+		if (paths.empty()) {
+			throw BinderException("read_openzl: the path list is empty");
+		}
+	} else {
+		paths.push_back(arg.ToString());
+	}
+	string list;
+	for (auto &p : paths) {
+		const string full = StringUtil::StartsWith(p, "openzl://") ? p : "openzl://" + p;
+		list += (list.empty() ? "" : ", ") + KeywordHelper::WriteQuoted(full, '\'');
+	}
+	string sql = "SELECT * FROM read_parquet([" + list + "]";
+	for (auto &kv : input.named_parameters) {
+		if (kv.second.IsNull()) {
+			continue; // not given (keyword-only parameters default to NULL)
+		}
+		sql += ", " + KeywordHelper::WriteOptionallyQuoted(kv.first.GetIdentifierName()) +
+		       " := " + kv.second.ToSQLString();
+	}
+	sql += ")";
+	Parser parser(context);
+	parser.ParseQuery(sql);
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		throw InternalException("read_openzl: could not build the read_parquet query");
+	}
+	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+	return make_uniq<SubqueryRef>(std::move(select));
+}
+
+static TableFunctionSet GetReadOpenzlFunctions() {
+	TableFunctionSet set("read_openzl");
+	vector<LogicalType> types {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)};
+	for (auto &type : types) {
+		TableFunction f("read_openzl", vector<LogicalType> {type}, nullptr);
+		f.bind_replace = ReadOpenzlBindReplace;
+		for (auto name : kReadOpenzlPassThrough) {
+			// filename takes a BOOLEAN or a column name, as in read_parquet
+			auto t = string(name) == "filename" ? LogicalType::ANY : LogicalType::BOOLEAN;
+			f.GetSignature().AddKeywordOnly(name, t, Value(string(name) == "filename" ? LogicalType::SQLNULL : t));
+		}
+		set.AddFunction(f);
+	}
+	return set;
+}
 
 // openzl_train(sample_paths, output_path[, named options...]) -> table
 //
@@ -690,6 +757,12 @@ inline void OpenzlFallbackChunksFun(DataChunk &args, ExpressionState &state, Vec
 	ConstantVector::GetData<int64_t>(result)[0] = g_fallback_chunks.load();
 }
 
+// Process-wide count of archive chunks decompressed by openzl:// reads (stored-footer and cache hits excluded).
+inline void OpenzlDecompressedChunksFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<int64_t>(result)[0] = static_cast<int64_t>(OpenzlDecompressedChunks());
+}
+
 // COPY tbl TO 'data.zl' (FORMAT OPENZL)
 //
 // Delegates entirely to the catalog's registered "parquet" CopyFunction to do
@@ -726,6 +799,11 @@ struct OpenzlCopyBindData : public FunctionData {
 	// instead of failing the COPY. Chunks are independent frames, so mixing is valid. Counted in
 	// openzl_fallback_chunks().
 	bool fallback_to_generic = false;
+	// Archive container version (openzl_container_version / CONTAINER_VERSION): 2 stores each chunk's parquet footer
+	// so readers can plan without decompressing; 1 is the previous layout, for older readers.
+	int container_version = openzl_bridge::kDefaultContainerVersion;
+	// Chunks compressed concurrently (openzl_compress_threads / COMPRESS_THREADS), while the next chunk stages.
+	idx_t compress_threads = 1;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto result = make_uniq<OpenzlCopyBindData>();
@@ -738,6 +816,8 @@ struct OpenzlCopyBindData : public FunctionData {
 		result->max_compress_bytes = max_compress_bytes;
 		result->graph = graph;
 		result->fallback_to_generic = fallback_to_generic;
+		result->container_version = container_version;
+		result->compress_threads = compress_threads;
 		return std::move(result);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -748,7 +828,8 @@ struct OpenzlCopyBindData : public FunctionData {
 		       chunk_size_bytes == other.chunk_size_bytes && max_compress_bytes == other.max_compress_bytes &&
 		       graph.format_version == other.graph.format_version && graph.profile == other.graph.profile &&
 		       graph.parquet_chunk_bytes == other.graph.parquet_chunk_bytes &&
-		       graph.permissive == other.graph.permissive && fallback_to_generic == other.fallback_to_generic;
+		       graph.permissive == other.graph.permissive && fallback_to_generic == other.fallback_to_generic &&
+		       container_version == other.container_version && compress_threads == other.compress_threads;
 	}
 };
 
@@ -764,6 +845,16 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 	// use the non-parallel COPY sink), except the very first init.
 	idx_t chunk_index = 0;
 	bool current_chunk_open = false;
+	// Chunks being compressed in the background, appended to the archive in order.
+	struct PendingChunk {
+		std::future<std::string> frame;
+		uint64_t raw_size;
+		std::string footer;
+	};
+	std::deque<PendingChunk> pending;
+	// For FILE_SIZE_BYTES: compressed and canonical bytes of the chunks appended so far.
+	uint64_t appended_compressed = 0;
+	uint64_t appended_raw = 0;
 };
 
 struct OpenzlCopyLocalState : public LocalFunctionData {
@@ -791,6 +882,24 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 		if (rg_it != input.info.options.end() && !rg_it->second.empty()) {
 			parquet_info.options[opt] = rg_it->second;
 		}
+	}
+	{
+		Value v;
+		int64_t threads = 0;
+		if (context.TryGetCurrentSetting("openzl_compress_threads", v) && !v.IsNull()) {
+			threads = v.GetValue<int64_t>();
+		}
+		auto ct_it = input.info.options.find("compress_threads");
+		if (ct_it != input.info.options.end() && !ct_it->second.empty()) {
+			threads = ct_it->second[0].GetValue<int64_t>();
+		}
+		if (threads < 0) {
+			throw BinderException("COMPRESS_THREADS must be >= 0 (0 = automatic)");
+		}
+		if (threads == 0) {
+			threads = std::max<int64_t>(1, std::min<int64_t>(4, std::thread::hardware_concurrency()));
+		}
+		result->compress_threads = static_cast<idx_t>(threads);
 	}
 	parquet_info.file_path = input.info.file_path;
 	parquet_info.options["compression"] = {Value("uncompressed")};
@@ -835,6 +944,19 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 	auto perm_it = input.info.options.find("permissive");
 	if (perm_it != input.info.options.end() && !perm_it->second.empty()) {
 		result->graph.permissive = perm_it->second[0].GetValue<bool>() ? 1 : 0;
+	}
+	{
+		Value v;
+		if (context.TryGetCurrentSetting("openzl_container_version", v) && !v.IsNull()) {
+			result->container_version = static_cast<int>(v.GetValue<int64_t>());
+		}
+		auto cv_it = input.info.options.find("container_version");
+		if (cv_it != input.info.options.end() && !cv_it->second.empty()) {
+			result->container_version = static_cast<int>(cv_it->second[0].GetValue<int64_t>());
+		}
+		if (result->container_version != 1 && result->container_version != 2) {
+			throw BinderException("CONTAINER_VERSION must be 1 or 2");
+		}
 	}
 	auto fb_it = input.info.options.find("fallback_to_generic");
 	if (fb_it != input.info.options.end() && !fb_it->second.empty()) {
@@ -897,55 +1019,108 @@ static std::string CompressChunkWithFallback(const OpenzlCopyBindData &bind_data
 
 // Finishes the current chunk's parquet file, OpenZL-compresses it and appends
 // the frame to the archive; removes the staging file/buffer either way.
+// Appends finished background compressions to the archive, in chunk order, until at most `keep` are pending.
+static void OpenzlDrainChunks(OpenzlCopyGlobalState &gstate, size_t keep) {
+	while (gstate.pending.size() > keep) {
+		auto chunk = std::move(gstate.pending.front());
+		gstate.pending.pop_front();
+		try {
+			auto frame = chunk.frame.get();
+			gstate.appended_compressed += frame.size();
+			gstate.appended_raw += chunk.raw_size;
+			gstate.archive->Append(frame, chunk.raw_size, chunk.footer);
+		} catch (const openzl_bridge::Error &e) {
+			throw IOException(e.what());
+		}
+	}
+}
+
+// Finishes the current chunk's parquet file and starts OpenZL-compressing it on a background thread (up to
+// compress_threads at once, so the next chunk stages meanwhile); removes the staging file/buffer either way.
 static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data, OpenzlCopyGlobalState &gstate) {
 	bind_data.parquet_copy_function.copy_to_finalize(context, *bind_data.parquet_bind_data,
 	                                                 *gstate.parquet_global_state);
 	gstate.parquet_global_state.reset();
 	gstate.current_chunk_open = false;
-	std::string frame;
+	std::string canonical_bytes;
 	try {
 		if (bind_data.in_memory) {
 			// TakeBuffer() removes the entry regardless of what happens next.
-			std::string canonical_bytes = OpenzlBufferFileSystem::TakeBuffer(gstate.tmp_parquet_path);
-			frame = CompressChunkWithFallback(bind_data, canonical_bytes);
+			canonical_bytes = OpenzlBufferFileSystem::TakeBuffer(gstate.tmp_parquet_path);
 		} else {
 			// Read the staged file, refusing an oversized one before allocating.
-			std::string canonical_bytes;
-			{
-				std::ifstream f(gstate.tmp_parquet_path, std::ios::binary | std::ios::ate);
-				if (!f) {
-					throw openzl_bridge::Error("openzl: could not read staging file " + gstate.tmp_parquet_path);
-				}
-				auto size = static_cast<size_t>(f.tellg());
-				if (size > bind_data.max_compress_bytes) {
-					throw openzl_bridge::Error(
-					    "openzl: staged parquet chunk is " + std::to_string(size) + " bytes, over the " +
-					    std::to_string(bind_data.max_compress_bytes) +
-					    "-byte compress limit; lower CHUNK_SIZE_BYTES / openzl_chunk_size_bytes, or raise "
-					    "SET openzl_max_compress_bytes.");
-				}
-				canonical_bytes.resize(size);
-				f.seekg(0);
-				f.read(&canonical_bytes[0], static_cast<std::streamsize>(size));
+			auto f = FileSystem::GetFileSystem(context).OpenFile(gstate.tmp_parquet_path, FileFlags::FILE_FLAGS_READ);
+			auto size = static_cast<size_t>(f->GetFileSize());
+			if (size > bind_data.max_compress_bytes) {
+				throw openzl_bridge::Error(
+				    "openzl: staged parquet chunk is " + std::to_string(size) + " bytes, over the " +
+				    std::to_string(bind_data.max_compress_bytes) +
+				    "-byte compress limit; lower CHUNK_SIZE_BYTES / openzl_chunk_size_bytes, or raise "
+				    "SET openzl_max_compress_bytes.");
 			}
-			frame = CompressChunkWithFallback(bind_data, canonical_bytes);
+			canonical_bytes.resize(size);
+			if (size) {
+				f->Read(&canonical_bytes[0], size, 0);
+			}
 		}
 	} catch (const openzl_bridge::Error &e) {
 		if (!bind_data.in_memory) {
-			std::remove(gstate.tmp_parquet_path.c_str());
+			FileSystem::GetFileSystem(context).TryRemoveFile(gstate.tmp_parquet_path);
 		}
 		throw IOException(e.what());
 	}
 	if (!bind_data.in_memory) {
-		std::remove(gstate.tmp_parquet_path.c_str());
+		FileSystem::GetFileSystem(context).TryRemoveFile(gstate.tmp_parquet_path);
 	}
-	try {
-		gstate.archive->Append(frame);
-	} catch (const openzl_bridge::Error &e) {
-		throw IOException(e.what());
-	}
+	OpenzlDrainChunks(gstate, bind_data.compress_threads - 1);
+	OpenzlCopyGlobalState::PendingChunk chunk;
+	chunk.raw_size = canonical_bytes.size();
+	chunk.footer = openzl_bridge::ParquetFooter(canonical_bytes);
+	const OpenzlCopyBindData *bd = &bind_data;
+	chunk.frame = std::async(
+	    std::launch::async,
+	    [bd](std::string bytes) {
+		    try {
+			    return CompressChunkWithFallback(*bd, bytes);
+		    } catch (const openzl_bridge::Error &e) {
+			    throw IOException(e.what());
+		    }
+	    },
+	    std::move(canonical_bytes));
+	gstate.pending.push_back(std::move(chunk));
 	gstate.chunk_index++;
 }
+
+// ChunkedArchiveWriter sink over a DuckDB file handle (local, s3://, ... -- whatever the file system resolves).
+struct DuckFileSink : openzl_bridge::ByteSink {
+	DuckFileSink(FileSystem &fs, string path) : fs(fs), path(std::move(path)) {
+		handle = fs.OpenFile(this->path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	}
+	void Write(const char *data, size_t n) override {
+		handle->Write(const_cast<char *>(data), n);
+	}
+	void Close() override {
+		handle->Sync();
+		handle->Close();
+		handle.reset();
+	}
+	void Abort() override {
+		if (handle) {
+			try {
+				handle->Close();
+			} catch (...) {
+			}
+			handle.reset();
+		}
+		try {
+			fs.TryRemoveFile(path);
+		} catch (...) {
+		}
+	}
+	FileSystem &fs;
+	string path;
+	unique_ptr<FileHandle> handle;
+};
 
 // Current staged size of the chunk in progress (bytes the parquet writer has
 // flushed so far; a row group's worth may still be buffered in memory).
@@ -962,7 +1137,17 @@ static unique_ptr<GlobalFunctionData> OpenzlCopyInitGlobal(ClientContext &contex
 	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
 	auto result = make_uniq<OpenzlCopyGlobalState>();
 	result->final_zl_path = file_path;
-	result->archive = make_uniq<openzl_bridge::ChunkedArchiveWriter>(file_path);
+	if (!bind_data.in_memory && FileSystem::IsRemoteFile(file_path)) {
+		throw NotImplementedException("COPY ... (FORMAT OPENZL, IN_MEMORY false) stages next to the destination, so it "
+		                              "needs a local destination; use the default IN_MEMORY true for \"%s\"",
+		                              file_path);
+	}
+	// Write through DuckDB's file layer, so COPY ... TO 's3://bucket/x.zl' (FORMAT OPENZL) works like parquet's.
+	auto &fs = FileSystem::GetFileSystem(context);
+	result->archive = make_uniq<openzl_bridge::ChunkedArchiveWriter>(file_path, [&fs, file_path]() {
+		return std::unique_ptr<openzl_bridge::ByteSink>(new DuckFileSink(fs, file_path));
+	});
+	result->archive->SetContainerVersion(bind_data.container_version);
 	OpenzlStartChunk(context, bind_data, *result);
 	return std::move(result);
 }
@@ -995,6 +1180,69 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 	                                             *lstate.parquet_local_state, input);
 }
 
+// Batch mode (DuckDB's ordered batch COPY, used when insertion order is preserved): the operator collects
+// row-group-sized batches -- honouring ROW_GROUP_SIZE / ROW_GROUP_SIZE_BYTES, which DuckDB 2.0 applies only here
+// -- and flushes them in order on one thread. Each batch becomes one parquet row group of the current chunk;
+// parquet's own prepare step runs at flush time, because a prepared row group belongs to one chunk's writer and
+// a chunk can rotate between batches.
+struct OpenzlPreparedBatch : public PreparedBatchData {
+	unique_ptr<ColumnDataCollection> collection;
+};
+
+static CopyFunctionExecutionMode OpenzlCopyExecutionMode(bool preserve_insertion_order, bool supports_batch_index) {
+	return preserve_insertion_order && supports_batch_index ? CopyFunctionExecutionMode::BATCH_COPY_TO_FILE
+	                                                        : CopyFunctionExecutionMode::REGULAR_COPY_TO_FILE;
+}
+
+static unique_ptr<PreparedBatchData> OpenzlCopyPrepareBatch(ClientContext &context, FunctionData &bind_data,
+                                                            GlobalFunctionData &gstate,
+                                                            unique_ptr<ColumnDataCollection> collection) {
+	auto result = make_uniq<OpenzlPreparedBatch>();
+	result->collection = std::move(collection);
+	return std::move(result);
+}
+
+static void OpenzlCopyFlushBatch(ClientContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p,
+                                 PreparedBatchData &batch_p) {
+	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
+	auto &gstate = gstate_p.Cast<OpenzlCopyGlobalState>();
+	auto &batch = batch_p.Cast<OpenzlPreparedBatch>();
+	if (!batch.collection || batch.collection->Count() == 0) {
+		return;
+	}
+	if (bind_data.chunk_size_bytes > 0 && OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
+		OpenzlEndChunk(context, bind_data, gstate);
+		OpenzlStartChunk(context, bind_data, gstate);
+	}
+	auto &pq = bind_data.parquet_copy_function;
+	auto prepared = pq.prepare_batch(context, *bind_data.parquet_bind_data, *gstate.parquet_global_state,
+	                                 std::move(batch.collection));
+	pq.flush_batch(context, *bind_data.parquet_bind_data, *gstate.parquet_global_state, *prepared);
+}
+
+// FILE_SIZE_BYTES: the archive's size so far -- compressed bytes already appended, plus the chunks still being
+// compressed and the chunk being staged, estimated at the archive's compression ratio so far (1/3 before the
+// first chunk is done).
+static idx_t OpenzlCopyFileSizeBytes(GlobalFunctionData &gstate_p) {
+	auto &gstate = gstate_p.Cast<OpenzlCopyGlobalState>();
+	uint64_t unfinished = 0;
+	for (auto &chunk : gstate.pending) {
+		unfinished += chunk.raw_size;
+	}
+	if (gstate.current_chunk_open) {
+		unfinished += gstate.tmp_parquet_path.empty() ? 0 : OpenzlBufferFileSystem::PeekSize(gstate.tmp_parquet_path);
+	}
+	const double ratio =
+	    gstate.appended_raw ? double(gstate.appended_compressed) / double(gstate.appended_raw) : 1.0 / 3.0;
+	return gstate.appended_compressed + static_cast<idx_t>(double(unfinished) * ratio);
+}
+
+static optional_idx OpenzlCopyDesiredBatchSize(ClientContext &context, FunctionData &bind_data_p) {
+	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
+	auto &pq = bind_data.parquet_copy_function;
+	return pq.desired_batch_size ? pq.desired_batch_size(context, *bind_data.parquet_bind_data) : optional_idx();
+}
+
 static void OpenzlCopyCombine(ExecutionContext &context, FunctionData &bind_data_p, GlobalFunctionData &gstate_p,
                               LocalFunctionData &lstate_p) {
 	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
@@ -1008,6 +1256,7 @@ static void OpenzlCopyFinalize(ClientContext &context, FunctionData &bind_data_p
 	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
 	auto &gstate = gstate_p.Cast<OpenzlCopyGlobalState>();
 	OpenzlEndChunk(context, bind_data, gstate);
+	OpenzlDrainChunks(gstate, 0);
 	try {
 		gstate.archive->Finish();
 	} catch (const openzl_bridge::Error &e) {
@@ -1019,6 +1268,11 @@ static CopyFunction GetOpenzlCopyFunction() {
 	CopyFunction function("openzl");
 	function.copy_to_bind = OpenzlCopyBind;
 	function.copy_to_initialize_global = OpenzlCopyInitGlobal;
+	function.execution_mode = OpenzlCopyExecutionMode;
+	function.prepare_batch = OpenzlCopyPrepareBatch;
+	function.flush_batch = OpenzlCopyFlushBatch;
+	function.desired_batch_size = OpenzlCopyDesiredBatchSize;
+	function.file_size_bytes = OpenzlCopyFileSizeBytes;
 	function.copy_to_initialize_local = OpenzlCopyInitLocal;
 	function.copy_to_sink = OpenzlCopySink;
 	function.copy_to_combine = OpenzlCopyCombine;
@@ -1071,7 +1325,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// "s3://"/"https://" -- and "openzl-buffer://", the writable in-memory
 	// scheme COPY ... FORMAT OPENZL's IN_MEMORY option stages into.
 	auto &fs = loader.GetDatabaseInstance().GetFileSystem();
-	fs.RegisterSubSystem(make_uniq<OpenzlFileSystem>());
+	// The archive layer reads/writes through the *underlying* virtual file system: the database-level wrapper
+	// (an OpenerFileSystem) refuses explicit openers, and openzl:// passes on the opener it is called with.
+	auto opener_fs = dynamic_cast<OpenerFileSystem *>(&fs);
+	FileSystem &inner_fs = opener_fs ? opener_fs->GetFileSystem() : fs;
+	fs.RegisterSubSystem(make_uniq<OpenzlFileSystem>(inner_fs));
 	fs.RegisterSubSystem(make_uniq<OpenzlBufferFileSystem>());
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
@@ -1105,6 +1363,32 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "when a trained compressor is used, strict for the generic graph; true/false force it.",
 	    LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 	loader.RegisterFunction(ScalarFunction("openzl_fallback_chunks", {}, LogicalType::BIGINT, OpenzlFallbackChunksFun));
+	loader.RegisterFunction(
+	    ScalarFunction("openzl_decompressed_chunks", {}, LogicalType::BIGINT, OpenzlDecompressedChunksFun));
+	config.AddExtensionOption("openzl_container_version",
+	                          "Archive layout written by COPY ... (FORMAT OPENZL) and openzl:// writes: 2 (default) "
+	                          "stores each chunk's parquet footer uncompressed, so reading metadata or skipping a "
+	                          "chunk by its statistics needs no decompression; 1 = the earlier layout, for older "
+	                          "readers of this extension.",
+	                          LogicalType::BIGINT, Value::BIGINT(openzl_bridge::kDefaultContainerVersion),
+	                          [](ClientContext &context, SetScope scope, Value &parameter) {
+		                          auto v = parameter.GetValue<int64_t>();
+		                          if (v != 1 && v != 2) {
+			                          throw InvalidInputException("openzl_container_version must be 1 or 2");
+		                          }
+	                          });
+	config.AddExtensionOption("openzl_compress_threads",
+	                          "COPY ... (FORMAT OPENZL): how many chunks are OpenZL-compressed at once, on background "
+	                          "threads, while the next chunk is staged. 0 (default) = automatic (up to 4). Each one "
+	                          "in flight holds about 4x CHUNK_SIZE_BYTES of memory.",
+	                          LogicalType::BIGINT, Value::BIGINT(0));
+	config.AddExtensionOption("openzl_cache_bytes",
+	                          "Keep the most recently decompressed archive chunks in memory across queries, up to "
+	                          "this many bytes (process-wide). 0 (default) = no cache: each query decompresses again.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0),
+	                          [](ClientContext &context, SetScope scope, Value &parameter) {
+		                          OpenzlSetCacheBytes(parameter.GetValue<uint64_t>());
+	                          });
 	config.AddExtensionOption("openzl_parquet_chunk_bytes",
 	                          "Parquet profile: split the input into independently compressed chunks of about this "
 	                          "many bytes inside each frame. -1 (default) = auto: 20000000 when the format version "
@@ -1118,14 +1402,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("openzl_chunk_size_bytes",
 	                          "COPY ... (FORMAT OPENZL) starts a new independent chunk once the staged parquet reaches "
 	                          "this many bytes, bounding peak memory regardless of table size; 0 disables chunking. "
-	                          "Default 256000000. Overridable per COPY with CHUNK_SIZE_BYTES.",
+	                          "Default 32000000. Overridable per COPY with CHUNK_SIZE_BYTES.",
 	                          LogicalType::UBIGINT, Value::UBIGINT(openzl_bridge::kDefaultChunkBytes));
 
 	loader.RegisterFunction(
 	    ScalarFunction("openzl_chunk_count", {LogicalType::VARCHAR}, LogicalType::BIGINT, OpenzlChunkCountFun));
 
-	auto read_openzl_info = DefaultTableFunctionGenerator::CreateTableMacroInfo(OpenzlReadMacro);
-	loader.RegisterFunction(*read_openzl_info);
+	loader.RegisterFunction(GetReadOpenzlFunctions());
 
 	loader.RegisterFunction(GetOpenzlCopyFunction());
 	loader.RegisterFunction(GetOpenzlTrainFunction());

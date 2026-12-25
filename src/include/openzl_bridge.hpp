@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -42,8 +44,10 @@ struct Error : std::runtime_error {
 // explicit `max_input_bytes` so callers can override it per call.
 constexpr size_t kDefaultMaxCompressBytes = 500000000ULL;
 // Default chunk size for COPY ... FORMAT OPENZL: comfortably under the cap even
-// after a row group of overshoot; measured free in time and ratio.
-constexpr size_t kDefaultChunkBytes = 256000000ULL;
+// after a row group of overshoot. 32MB: small enough that a version-2 archive can skip most of a table by
+// row-group statistics and that scan threads decompress different chunks in parallel, for about +0.75% size
+// against 256MB chunks on a 20M-row NBBO day.
+constexpr size_t kDefaultChunkBytes = 32000000ULL;
 
 // Which OpenZL graph compresses the parquet bytes, and how the frame is
 // written. All fields are optional (defaults reproduce the historical
@@ -115,16 +119,52 @@ void Decompress(const std::string &input_path, const std::string &output_path);
 //   | chunk_count u64 | "OZLCHNK1"          (all integers little-endian)
 // A single-chunk result is written as a plain OpenZL frame instead (no
 // container), so small archives and every pre-chunking archive are unchanged.
+//
+// Container version 2 adds each chunk's parquet footer, stored uncompressed, so a reader can plan from the
+// parquet metadata (schema, row-group statistics, row counts) without decompressing, and decompress a chunk
+// only when its data pages are actually read:
+//   "OZLCHNK2" | frame 0 | ... | frame n-1 | footer 0 | ... | footer n-1
+//   | (frame offset, frame length, decompressed size, footer offset, footer length) u64 x5 per chunk
+//   | chunk_count u64 | "OZLCHNK2"
+// A chunk's "footer" is the parquet file's tail: FileMetaData + its u32 length + "PAR1". Version 2 is
+// always a container, even for a single chunk.
+
+constexpr int kDefaultContainerVersion = 2;
 
 struct ChunkRange {
 	uint64_t offset;
 	uint64_t length;
+	// Version 2 only (0 otherwise): the chunk's decompressed (canonical parquet) size and where its stored
+	// parquet footer sits in the archive.
+	uint64_t raw_size = 0;
+	uint64_t footer_offset = 0;
+	uint64_t footer_length = 0;
 };
 
 // True and fills `out` if `path` is a multi-chunk container; false if it's a
 // plain single OpenZL frame. Throws openzl_bridge::Error on a corrupt container
 // or an unreadable file.
 bool ReadContainerIndex(const std::string &path, std::vector<ChunkRange> &out);
+
+// Storage-agnostic forms, for hosts that read archives through their own file layer (e.g. DuckDB's, so
+// s3:// / https:// work): `read(offset, length)` returns exactly those bytes of an archive of `size` bytes.
+// The container index costs three small range reads (head, trailer, index), whatever the archive size.
+using RangeReader = std::function<std::string(uint64_t offset, uint64_t length)>;
+bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<ChunkRange> &out, const std::string &label);
+// The parquet tail (FileMetaData + u32 length + "PAR1") of a complete parquet file, or "" if `bytes` doesn't
+// end like one.
+std::string ParquetFooter(const std::string &bytes);
+// Decompress one OpenZL frame held in memory (`label` names it in errors).
+std::string DecompressFrame(const std::string &frame, const std::string &label);
+
+// Where ChunkedArchiveWriter puts its bytes. Write is called in order; then exactly one of Close/Abort.
+struct ByteSink {
+	virtual ~ByteSink() = default;
+	virtual void Write(const char *data, size_t n) = 0;
+	virtual void Close() = 0;
+	virtual void Abort() = 0;
+};
+using SinkFactory = std::function<std::unique_ptr<ByteSink>()>;
 
 // Number of independent parquet chunks in the archive: 1 for a plain frame.
 size_t ChunkCount(const std::string &path);
@@ -142,6 +182,12 @@ std::string DecompressChunkToBuffer(const std::string &path, size_t index);
 class ChunkedArchiveWriter {
 public:
 	explicit ChunkedArchiveWriter(std::string path);
+	// Writes through a host-provided sink (opened lazily, once); `label` names the archive in errors.
+	ChunkedArchiveWriter(std::string label, SinkFactory open_sink);
+	// Container version (1 or 2, see above); set before the first Append.
+	void SetContainerVersion(int version);
+	// `raw_size` / `footer`: the chunk's canonical parquet size and footer (container version 2 stores them).
+	void Append(const std::string &compressed_frame, uint64_t raw_size, const std::string &footer);
 	~ChunkedArchiveWriter();
 	ChunkedArchiveWriter(const ChunkedArchiveWriter &) = delete;
 	ChunkedArchiveWriter &operator=(const ChunkedArchiveWriter &) = delete;
@@ -156,8 +202,11 @@ public:
 private:
 	std::string path_;
 	std::string first_;
-	std::ofstream out_;
+	SinkFactory open_sink_;
+	std::unique_ptr<ByteSink> sink_;
 	std::vector<ChunkRange> ranges_;
+	std::vector<std::string> footers_;
+	int version_ = 1;
 	uint64_t pos_ = 0;
 	size_t num_chunks_ = 0;
 	bool finished_ = false;

@@ -517,19 +517,50 @@ SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting1.zl');
 
 # ---- ROW_GROUP_SIZE passes through to parquet's writer ----
 
-# KNOWN ISSUE on DuckDB 2.0: the binder now consumes ROW_GROUP_SIZE itself and the parquet writer ignores it, so it no longer reaches
-# our staging writer (the assertion that counted row groups was removed). See README, "DuckDB 2.0 port".
+# DuckDB 2.0 sizes row groups only in its batch COPY operator, so COPY ... FORMAT OPENZL buffers rows itself
+# when ROW_GROUP_SIZE / ROW_GROUP_SIZE_BYTES is given and hands parquet one row group at a time.
 statement ok
 COPY lvl TO '__TEST_DIR__/openzl_rg_small.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 20000);
 
 statement ok
 COPY lvl TO '__TEST_DIR__/openzl_rg_default.zl' (FORMAT OPENZL);
 
+query II
+SELECT count(*), sum(a) = (SELECT sum(a) FROM lvl) FROM read_openzl('__TEST_DIR__/openzl_rg_small.zl');
+----
+200000	true
+
+# (DuckDB's batch operator rounds batches to whole 2048-row vectors, as it does for plain parquet.)
+query II
+SELECT count(DISTINCT row_group_id), max(row_group_num_rows) BETWEEN 20000 AND 20480 FROM parquet_metadata('openzl://__TEST_DIR__/openzl_rg_small.zl');
+----
+10	true
 
 query I
-SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_rg_small.zl');
+SELECT count(DISTINCT row_group_id) < 10 FROM parquet_metadata('openzl://__TEST_DIR__/openzl_rg_default.zl');
 ----
-200000
+true
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_rg_bytes.zl' (FORMAT OPENZL, ROW_GROUP_SIZE_BYTES '200KB');
+
+query I
+SELECT count(DISTINCT row_group_id) > 2 FROM parquet_metadata('openzl://__TEST_DIR__/openzl_rg_bytes.zl');
+----
+true
+
+# Background compression: the result is the same whatever the number of compress threads.
+statement ok
+COPY (SELECT range AS a, range % 13 AS b FROM range(1000000)) TO '__TEST_DIR__/openzl_ct1.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1000000, COMPRESS_THREADS 1);
+
+statement ok
+COPY (SELECT range AS a, range % 13 AS b FROM range(1000000)) TO '__TEST_DIR__/openzl_ct4.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1000000, COMPRESS_THREADS 4);
+
+query III
+SELECT openzl_chunk_count('__TEST_DIR__/openzl_ct4.zl') > 2, (SELECT sum(a * b) FROM read_openzl('__TEST_DIR__/openzl_ct1.zl')),
+       (SELECT sum(a * b) FROM read_openzl('__TEST_DIR__/openzl_ct4.zl'));
+----
+true	3000004999992	3000004999992
 
 # ---- FORMAT_VERSION / PROFILE / PARQUET_CHUNK_SIZE_BYTES ----
 
@@ -659,20 +690,26 @@ SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_v10.zl');
 
 # ---- default internal chunking (auto = 20MB when the format allows) ----
 
+# These sections compare archives byte for byte: keep each table in one chunk, so the bytes don't depend on
+# where parallel scans put the chunk boundaries.
+statement ok
+SET openzl_chunk_size_bytes = 0;
+
 statement ok
 CREATE TABLE big_txt AS SELECT range AS a, md5(range::VARCHAR) AS b, md5((range * 7)::VARCHAR) AS c FROM range(1500000);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_auto_chunk.zl' (FORMAT OPENZL);
+COPY big_txt TO '__TEST_DIR__/openzl_auto_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_explicit_20m.zl' (FORMAT OPENZL, PARQUET_CHUNK_SIZE_BYTES 20000000);
+COPY big_txt TO '__TEST_DIR__/openzl_explicit_20m.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 20000000);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_no_chunk.zl' (FORMAT OPENZL, PARQUET_CHUNK_SIZE_BYTES 0);
+COPY big_txt TO '__TEST_DIR__/openzl_no_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 0);
 
 # The default is exactly 20MB chunking, and it really differs from none for an
-# input bigger than one chunk.
+# input bigger than one chunk. (CHUNK_SIZE_BYTES 0: one table-level chunk, so the bytes don't depend on
+# where parallel scans put the chunk boundaries.)
 query II
 SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_auto_chunk.zl')) =
        (SELECT content FROM read_blob('__TEST_DIR__/openzl_explicit_20m.zl')),
@@ -806,6 +843,9 @@ too large
 statement ok
 RESET openzl_max_compress_bytes;
 
+statement ok
+RESET openzl_chunk_size_bytes;
+
 # ---- openzl_promote(fixed_width := true) and openzl_restore ----
 
 statement ok
@@ -913,3 +953,220 @@ SELECT name, field_id FROM parquet_schema('openzl://__TEST_DIR__/openzl_fieldids
 ----
 id	7
 s	9
+
+# ---- multi-file reads: lists, globs, hive partitions, read_parquet options ----
+
+statement ok
+COPY (SELECT range AS a FROM range(1000)) TO '__TEST_DIR__/openzl_multi_1.zl' (FORMAT OPENZL);
+
+statement ok
+COPY (SELECT range AS a FROM range(1000, 3000)) TO '__TEST_DIR__/openzl_multi_2.zl' (FORMAT OPENZL);
+
+query II
+SELECT count(*), sum(a) FROM read_openzl(['__TEST_DIR__/openzl_multi_1.zl', '__TEST_DIR__/openzl_multi_2.zl']);
+----
+3000	4498500
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_multi_*.zl');
+----
+3000	4498500
+
+query II
+SELECT count(*), sum(a) FROM read_parquet('openzl://__TEST_DIR__/openzl_multi_*.zl');
+----
+3000	4498500
+
+query II
+SELECT regexp_extract(filename, '[^/]+$') AS f, count(*) FROM read_openzl('__TEST_DIR__/openzl_multi_*.zl', filename := true) GROUP BY f ORDER BY f;
+----
+openzl_multi_1.zl	1000
+openzl_multi_2.zl	2000
+
+statement ok
+COPY (SELECT range AS a, range % 2 AS day FROM range(3000)) TO 'openzl://__TEST_DIR__/openzl_hive' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, PARTITION_BY (day));
+
+query II
+SELECT day, count(*) FROM read_openzl('__TEST_DIR__/openzl_hive/*/*.parquet', hive_partitioning := true) GROUP BY day ORDER BY day;
+----
+0	1500
+1	1500
+
+# A glob mixing plain and chunked archives expands chunked ones into their chunks.
+query II
+SELECT count(*), sum(a) FROM read_openzl(['__TEST_DIR__/openzl_chunked.zl', '__TEST_DIR__/openzl_multi_1.zl']);
+----
+2001000	1999999499500
+
+statement error
+SELECT * FROM read_openzl('__TEST_DIR__/openzl_no_such_*.zl');
+----
+No files found
+
+statement error
+SELECT * FROM read_openzl([]::VARCHAR[]);
+----
+path list is empty
+
+# ---- container version 2: stored parquet footers, lazy decompression, cache ----
+
+statement ok
+COPY (SELECT range AS a, range % 7 AS b FROM range(2000000)) TO '__TEST_DIR__/openzl_v2.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 2000000);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/openzl_v2.zl') > 2;
+----
+true
+
+statement ok
+CREATE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+# Metadata-only queries are answered from the stored footers: no chunk is decompressed.
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_v2.zl');
+----
+2000000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+0
+
+# A filter that row-group statistics can answer decompresses only the chunk that holds the rows.
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2.zl') WHERE a < 1000;
+----
+1000	499500
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+1
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2.zl');
+----
+2000000	1999999000000
+
+# Cross-query cache: a second identical scan decompresses nothing more.
+statement ok
+SET openzl_cache_bytes = 1000000000;
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(b) FROM read_openzl('__TEST_DIR__/openzl_v2.zl');
+----
+5999995
+
+statement ok
+CREATE OR REPLACE TABLE dc2 AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(b) FROM read_openzl('__TEST_DIR__/openzl_v2.zl');
+----
+5999995
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc2);
+----
+0
+
+statement ok
+SET openzl_cache_bytes = 0;
+
+# A single-chunk version-2 archive reads as one file, and openzl_decompress still writes plain parquet.
+statement ok
+COPY (SELECT range AS a FROM range(100)) TO '__TEST_DIR__/openzl_v2_one.zl' (FORMAT OPENZL);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/openzl_v2_one.zl');
+----
+1
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2_one.zl');
+----
+100	4950
+
+statement ok
+SELECT openzl_decompress('__TEST_DIR__/openzl_v2_one.zl', '__TEST_DIR__/openzl_v2_one.parquet');
+
+query II
+SELECT count(*), sum(a) FROM read_parquet('__TEST_DIR__/openzl_v2_one.parquet');
+----
+100	4950
+
+# Version 1 is still written on request, and both versions read the same.
+statement ok
+COPY (SELECT range AS a FROM range(2000000)) TO '__TEST_DIR__/openzl_v1.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 2000000, CONTAINER_VERSION 1);
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v1.zl');
+----
+2000000	1999999000000
+
+statement ok
+COPY (SELECT range AS a FROM range(100)) TO '__TEST_DIR__/openzl_v1_one.zl' (FORMAT OPENZL, CONTAINER_VERSION 1);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_v1_one.zl');
+----
+100
+
+statement error
+COPY (SELECT 1 AS a) TO '__TEST_DIR__/openzl_bad.zl' (FORMAT OPENZL, CONTAINER_VERSION 3);
+----
+CONTAINER_VERSION must be 1 or 2
+
+# openzl:// writes are single-chunk version-2 containers too.
+statement ok
+COPY (SELECT range AS a FROM range(1000)) TO 'openzl://__TEST_DIR__/openzl_v2_write.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2_write.zl');
+----
+1000	499500
+
+# ---- writer parity: PARTITION_BY, FILE_SIZE_BYTES ----
+
+statement ok
+COPY (SELECT range AS a, range % 3 AS k FROM range(30000)) TO '__TEST_DIR__/openzl_part' (FORMAT OPENZL, PARTITION_BY (k));
+
+query III
+SELECT k, count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_part/*/*.zl', hive_partitioning := true) GROUP BY k ORDER BY k;
+----
+0	10000	149985000
+1	10000	149995000
+2	10000	150005000
+
+statement ok
+COPY (SELECT range AS a, md5(range::VARCHAR) AS s FROM range(600000)) TO '__TEST_DIR__/openzl_fsb' (FORMAT OPENZL, FILE_SIZE_BYTES '5MB', CHUNK_SIZE_BYTES 2000000);
+
+query I
+SELECT count(*) > 1 FROM glob('__TEST_DIR__/openzl_fsb/*.zl');
+----
+true
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_fsb/*.zl');
+----
+600000	179999700000
+
+# ---- compatibility: archives written by earlier builds keep reading (test/data fixtures, format version 21) ----
+
+query IIII
+SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_openzl('test/data/openzl_fixture_v1.zl');
+----
+60000	1799970000	449992500.00	97
+
+query IIII
+SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_openzl('test/data/openzl_fixture_v2.zl');
+----
+60000	1799970000	449992500.00	97
+
+query II
+SELECT openzl_chunk_count('test/data/openzl_fixture_v1.zl'), openzl_chunk_count('test/data/openzl_fixture_v2.zl');
+----
+6	6

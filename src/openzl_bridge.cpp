@@ -29,6 +29,7 @@ using internal::WriteFile;
 namespace {
 
 constexpr char kContainerMagic[8] = {'O', 'Z', 'L', 'C', 'H', 'N', 'K', '1'};
+constexpr char kContainerMagic2[8] = {'O', 'Z', 'L', 'C', 'H', 'N', 'K', '2'};
 constexpr uint64_t kMagicLen = 8;
 
 void PutLE64(std::string &s, uint64_t v) {
@@ -47,48 +48,101 @@ uint64_t GetLE64(const char *p) {
 
 } // namespace
 
-bool ReadContainerIndex(const std::string &path, std::vector<ChunkRange> &out) {
+bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<ChunkRange> &out,
+                        const std::string &label) {
 	out.clear();
+	if (size < kMagicLen + 16) {
+		return false;
+	}
+	const std::string head = read(0, kMagicLen);
+	if (head.size() != kMagicLen) {
+		return false;
+	}
+	int version;
+	const char *magic;
+	if (std::memcmp(head.data(), kContainerMagic, kMagicLen) == 0) {
+		version = 1;
+		magic = kContainerMagic;
+	} else if (std::memcmp(head.data(), kContainerMagic2, kMagicLen) == 0) {
+		version = 2;
+		magic = kContainerMagic2;
+	} else {
+		return false;
+	}
+	const uint64_t entry = version == 1 ? 16 : 40;
+	const std::string tail = read(size - 16, 16);
+	if (tail.size() != 16 || std::memcmp(tail.data() + 8, magic, kMagicLen) != 0) {
+		throw Error("openzl_bridge: corrupt chunked archive (missing trailer): " + label);
+	}
+	const uint64_t count = GetLE64(tail.data());
+	if (count == 0 || count > (size - kMagicLen - 16) / entry) {
+		throw Error("openzl_bridge: corrupt chunked archive (bad chunk count): " + label);
+	}
+	const uint64_t index_bytes = count * entry;
+	const uint64_t index_start = size - 16 - index_bytes;
+	const std::string index = read(index_start, index_bytes);
+	if (index.size() != index_bytes) {
+		throw Error("openzl_bridge: corrupt chunked archive (unreadable index): " + label);
+	}
+	auto in_range = [&](uint64_t off, uint64_t len) {
+		return off >= kMagicLen && off <= index_start && len <= index_start - off;
+	};
+	for (uint64_t i = 0; i < count; i++) {
+		const char *e = index.data() + entry * i;
+		ChunkRange r {GetLE64(e), GetLE64(e + 8)};
+		if (version == 2) {
+			r.raw_size = GetLE64(e + 16);
+			r.footer_offset = GetLE64(e + 24);
+			r.footer_length = GetLE64(e + 32);
+			if (r.footer_length > r.raw_size || (r.footer_length && !in_range(r.footer_offset, r.footer_length))) {
+				throw Error("openzl_bridge: corrupt chunked archive (footer out of range): " + label);
+			}
+		}
+		if (!in_range(r.offset, r.length)) {
+			throw Error("openzl_bridge: corrupt chunked archive (chunk out of range): " + label);
+		}
+		out.push_back(r);
+	}
+	return true;
+}
+
+std::string ParquetFooter(const std::string &bytes) {
+	if (bytes.size() < 12 || std::memcmp(bytes.data() + bytes.size() - 4, "PAR1", 4) != 0 ||
+	    std::memcmp(bytes.data(), "PAR1", 4) != 0) {
+		return std::string();
+	}
+	const auto *p = reinterpret_cast<const unsigned char *>(bytes.data() + bytes.size() - 8);
+	const uint64_t meta = uint64_t(p[0]) | uint64_t(p[1]) << 8 | uint64_t(p[2]) << 16 | uint64_t(p[3]) << 24;
+	if (meta + 12 > bytes.size()) {
+		return std::string();
+	}
+	return bytes.substr(bytes.size() - 8 - meta);
+}
+
+bool ReadContainerIndex(const std::string &path, std::vector<ChunkRange> &out) {
 	std::ifstream f(path, std::ios::binary | std::ios::ate);
 	if (!f) {
 		throw Error("openzl_bridge: could not open archive: " + path);
 	}
 	const uint64_t size = static_cast<uint64_t>(f.tellg());
-	if (size < kMagicLen + 16) {
-		return false;
+	auto read = [&](uint64_t offset, uint64_t length) {
+		std::string buf(length, '\0');
+		f.clear();
+		f.seekg(static_cast<std::streamoff>(offset));
+		f.read(&buf[0], static_cast<std::streamsize>(length));
+		buf.resize(static_cast<size_t>(f.gcount()));
+		return buf;
+	};
+	return ReadContainerIndex(size, read, out, path);
+}
+
+std::string DecompressFrame(const std::string &frame, const std::string &label) {
+	try {
+		openzl::DCtx dctx;
+		return dctx.decompressSerial(frame);
+	} catch (const std::exception &e) {
+		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
 	}
-	char head[kMagicLen];
-	f.seekg(0);
-	f.read(head, kMagicLen);
-	if (!f || std::memcmp(head, kContainerMagic, kMagicLen) != 0) {
-		return false;
-	}
-	char tail[16];
-	f.seekg(static_cast<std::streamoff>(size - 16));
-	f.read(tail, 16);
-	if (!f || std::memcmp(tail + 8, kContainerMagic, kMagicLen) != 0) {
-		throw Error("openzl_bridge: corrupt chunked archive (missing trailer): " + path);
-	}
-	const uint64_t count = GetLE64(tail);
-	if (count == 0 || count > (size - kMagicLen - 16) / 16) {
-		throw Error("openzl_bridge: corrupt chunked archive (bad chunk count): " + path);
-	}
-	const uint64_t index_bytes = count * 16;
-	const uint64_t index_start = size - 16 - index_bytes;
-	std::string index(index_bytes, '\0');
-	f.seekg(static_cast<std::streamoff>(index_start));
-	f.read(&index[0], static_cast<std::streamsize>(index_bytes));
-	if (!f) {
-		throw Error("openzl_bridge: corrupt chunked archive (unreadable index): " + path);
-	}
-	for (uint64_t i = 0; i < count; i++) {
-		ChunkRange r {GetLE64(index.data() + 16 * i), GetLE64(index.data() + 16 * i + 8)};
-		if (r.offset < kMagicLen || r.offset > index_start || r.length > index_start - r.offset) {
-			throw Error("openzl_bridge: corrupt chunked archive (chunk out of range): " + path);
-		}
-		out.push_back(r);
-	}
-	return true;
 }
 
 size_t ChunkCount(const std::string &path) {
@@ -129,48 +183,137 @@ std::string DecompressChunkToBuffer(const std::string &path, size_t index) {
 	}
 }
 
-ChunkedArchiveWriter::ChunkedArchiveWriter(std::string path) : path_(std::move(path)) {
+namespace {
+// Local-file sink: the bridge's own default, for callers that pass a plain path.
+struct LocalFileSink : ByteSink {
+	explicit LocalFileSink(std::string path) : path_(std::move(path)) {
+		out_.open(path_, std::ios::binary | std::ios::trunc);
+		if (!out_) {
+			throw Error("openzl_bridge: could not open file for writing: " + path_);
+		}
+	}
+	void Write(const char *data, size_t n) override {
+		out_.write(data, static_cast<std::streamsize>(n));
+		if (!out_) {
+			throw Error("openzl_bridge: error writing file: " + path_);
+		}
+	}
+	void Close() override {
+		out_.close();
+		if (!out_) {
+			throw Error("openzl_bridge: error writing file: " + path_);
+		}
+	}
+	void Abort() override {
+		if (out_.is_open()) {
+			out_.close();
+		}
+		std::remove(path_.c_str());
+	}
+	std::string path_;
+	std::ofstream out_;
+};
+} // namespace
+
+ChunkedArchiveWriter::ChunkedArchiveWriter(std::string path) : path_(path) {
+	open_sink_ = [path]() {
+		return std::unique_ptr<ByteSink>(new LocalFileSink(path));
+	};
+}
+
+ChunkedArchiveWriter::ChunkedArchiveWriter(std::string label, SinkFactory open_sink)
+    : path_(std::move(label)), open_sink_(std::move(open_sink)) {
 }
 
 ChunkedArchiveWriter::~ChunkedArchiveWriter() {
 	if (!finished_) {
-		Abort();
+		try {
+			Abort();
+		} catch (...) {
+		}
 	}
 }
 
+void ChunkedArchiveWriter::SetContainerVersion(int version) {
+	if (version != 1 && version != 2) {
+		throw Error("openzl_bridge: container version must be 1 or 2, got " + std::to_string(version));
+	}
+	if (num_chunks_) {
+		throw Error("openzl_bridge: container version must be set before the first chunk");
+	}
+	version_ = version;
+}
+
+void ChunkedArchiveWriter::Append(const std::string &compressed_frame, uint64_t raw_size, const std::string &footer) {
+	if (version_ == 1) {
+		Append(compressed_frame);
+		return;
+	}
+	// Version 2: always a container; footers follow the frames, the index follows the footers.
+	if (!sink_) {
+		sink_ = open_sink_();
+		sink_->Write(kContainerMagic2, kMagicLen);
+		pos_ = kMagicLen;
+	}
+	num_chunks_++;
+	ChunkRange r {pos_, compressed_frame.size()};
+	r.raw_size = raw_size;
+	r.footer_length = footer.size();
+	ranges_.push_back(r);
+	footers_.push_back(footer);
+	sink_->Write(compressed_frame.data(), compressed_frame.size());
+	pos_ += compressed_frame.size();
+}
+
 void ChunkedArchiveWriter::Append(const std::string &compressed_frame) {
+	if (version_ == 2) {
+		throw Error("openzl_bridge: container version 2 needs each chunk's size and parquet footer");
+	}
 	num_chunks_++;
 	if (num_chunks_ == 1) {
 		first_ = compressed_frame;
 		return;
 	}
 	if (num_chunks_ == 2) {
-		out_.open(path_, std::ios::binary | std::ios::trunc);
-		if (!out_) {
-			throw Error("openzl_bridge: could not open file for writing: " + path_);
-		}
-		out_.write(kContainerMagic, kMagicLen);
+		sink_ = open_sink_();
+		sink_->Write(kContainerMagic, kMagicLen);
 		pos_ = kMagicLen;
 		ranges_.push_back({pos_, first_.size()});
-		out_.write(first_.data(), static_cast<std::streamsize>(first_.size()));
+		sink_->Write(first_.data(), first_.size());
 		pos_ += first_.size();
 		first_.clear();
 		first_.shrink_to_fit();
 	}
 	ranges_.push_back({pos_, compressed_frame.size()});
-	out_.write(compressed_frame.data(), static_cast<std::streamsize>(compressed_frame.size()));
+	sink_->Write(compressed_frame.data(), compressed_frame.size());
 	pos_ += compressed_frame.size();
-	if (!out_) {
-		throw Error("openzl_bridge: error writing file: " + path_);
-	}
 }
 
 void ChunkedArchiveWriter::Finish() {
 	if (num_chunks_ == 0) {
 		throw Error("openzl_bridge: cannot finish an archive with no chunks: " + path_);
 	}
-	if (num_chunks_ == 1) {
-		WriteFile(path_, first_);
+	if (version_ == 2) {
+		std::string tail;
+		for (size_t i = 0; i < ranges_.size(); i++) {
+			ranges_[i].footer_offset = ranges_[i].footer_length ? pos_ : 0;
+			tail += footers_[i];
+			pos_ += footers_[i].size();
+		}
+		for (const auto &r : ranges_) {
+			PutLE64(tail, r.offset);
+			PutLE64(tail, r.length);
+			PutLE64(tail, r.raw_size);
+			PutLE64(tail, r.footer_offset);
+			PutLE64(tail, r.footer_length);
+		}
+		PutLE64(tail, ranges_.size());
+		tail.append(kContainerMagic2, kMagicLen);
+		sink_->Write(tail.data(), tail.size());
+	} else if (num_chunks_ == 1) {
+		// A one-chunk table stays a plain single-frame archive (no container).
+		sink_ = open_sink_();
+		sink_->Write(first_.data(), first_.size());
 	} else {
 		std::string trailer;
 		for (const auto &r : ranges_) {
@@ -179,20 +322,18 @@ void ChunkedArchiveWriter::Finish() {
 		}
 		PutLE64(trailer, ranges_.size());
 		trailer.append(kContainerMagic, kMagicLen);
-		out_.write(trailer.data(), static_cast<std::streamsize>(trailer.size()));
-		out_.close();
-		if (!out_) {
-			throw Error("openzl_bridge: error writing file: " + path_);
-		}
+		sink_->Write(trailer.data(), trailer.size());
 	}
+	sink_->Close();
+	sink_.reset();
 	finished_ = true;
 }
 
 void ChunkedArchiveWriter::Abort() {
 	finished_ = true;
-	if (out_.is_open()) {
-		out_.close();
-		std::remove(path_.c_str());
+	if (sink_) {
+		auto sink = std::move(sink_);
+		sink->Abort();
 	}
 }
 
@@ -203,7 +344,10 @@ std::string DecompressToBuffer(const std::string &input_path) {
 		throw Error("openzl_bridge: input file not found: " + input_path);
 	}
 	std::vector<ChunkRange> ranges;
-	if (ReadContainerIndex(input_path, ranges)) {
+	if (ReadContainerIndex(input_path, ranges) && ranges.size() == 1) {
+		return DecompressChunkToBuffer(input_path, 0); // a single-chunk (version 2) container
+	}
+	if (!ranges.empty()) {
 		throw Error("openzl_bridge: " + input_path + " is a chunked archive (" + std::to_string(ranges.size()) +
 		            " independent parquet chunks), which can't be a single parquet file. Read it with "
 		            "read_openzl(), or write it out with COPY (SELECT * FROM read_openzl('...')) TO "
