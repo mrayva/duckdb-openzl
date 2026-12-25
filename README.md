@@ -6,12 +6,12 @@ Parquet files.
 
 This repository is based on https://github.com/duckdb/extension-template.
 
-> **Branch `duckdb-2.0`**: this is the port to DuckDB 2.0 (`v2.0.0-dev1`, the same `duckdb` / `extension-ci-tools` commits DuckLake
-> `main` builds against; `main` stays on DuckDB 1.5.x). API changes handled: `Identifier` for column and option names,
-> `Connection::Submit` + `QueryResultStream` instead of `SendQuery`, `BaseQueryResult::GetTypes()/GetNames()`. Builds together with
-> DuckLake and passes the test suite (237 assertions) **except**: `COPY ... (FORMAT OPENZL, ROW_GROUP_SIZE n)` no longer takes effect --
-> DuckDB 2.0's binder consumes the option itself and the parquet writer ignores it -- so that assertion is removed until fixed.
-> `.github/workflows` still points at the 1.5 CI tools and is untested for 2.0.
+> **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
+> `main` stays on DuckDB 1.5.x (`v1.5.6`). API changes handled: `Identifier` for column and option names,
+> `Connection::Submit` + `QueryResultStream` instead of `SendQuery`, `BaseQueryResult::GetTypes()/GetNames()`. CI (format, tidy
+> and the extension build on every platform) passes. Known gap: `COPY ... (FORMAT OPENZL, ROW_GROUP_SIZE n)` no longer takes
+> effect -- DuckDB 2.0's binder consumes the option itself and the parquet writer ignores it -- so that test assertion is removed
+> until fixed.
 
 ## Status: native-linked
 
@@ -608,7 +608,7 @@ Every reader of such a DuckLake needs this extension loaded, and DuckLake itself
 
 ```sh
 git submodule update --init --recursive
-make set_duckdb_version DUCKDB_GIT_VERSION=v1.5.5   # match your target DuckDB
+make set_duckdb_version DUCKDB_GIT_VERSION=v2.0.1   # match your target DuckDB
 make
 ```
 
