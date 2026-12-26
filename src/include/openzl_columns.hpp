@@ -47,7 +47,11 @@ struct ColumnSplit {
 // Splits a canonical parquet file per top-level column (a struct, list or map column keeps all its leaves in one
 // single-column file). Returns false -- leave the chunk whole -- for anything it doesn't handle: encryption, a
 // malformed footer or schema, overlapping or out-of-range column chunks.
-bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out);
+// column_frame_bytes: each single-column file covers consecutive row groups until that column's bytes reach this size
+// (0 = all row groups in one file), so a query whose filter rules out row groups decompresses only the frames of the
+// ones it reads, while small columns and small row groups still compress in large frames.
+constexpr size_t kDefaultColumnFrameBytes = 1 << 20;
+bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t column_frame_bytes = 0);
 
 // Lays out a bundle from a split and the compressed frame of each single-column file (same order as split.minis).
 std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::string> &frames);

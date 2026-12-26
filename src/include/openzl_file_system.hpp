@@ -19,6 +19,7 @@
 #include "duckdb/common/file_system.hpp"
 
 #include "openzl_bridge.hpp"
+#include "openzl_columns.hpp"
 
 namespace duckdb {
 
@@ -31,6 +32,8 @@ struct OpenzlWriteSettings {
 	int container_version = openzl_bridge::kDefaultContainerVersion;
 	// Container version 3: how many columns compress at once (openzl_compress_threads; 0 = automatic).
 	size_t compress_threads = 0;
+	// Container version 3: bytes per column frame (openzl_column_frame_bytes; 0 = the whole file).
+	size_t column_frame_bytes = openzl_bridge::kDefaultColumnFrameBytes;
 };
 
 // One archive chunk (or a whole single-frame archive) as a readable parquet file, shared by every handle

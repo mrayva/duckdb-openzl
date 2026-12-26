@@ -309,8 +309,9 @@ namespace se { // SchemaElement
 constexpr int16_t NUM_CHILDREN = 5;
 }
 namespace rg { // RowGroup
+constexpr int16_t NUM_ROWS = 3;
 constexpr int16_t COLUMNS = 1, TOTAL_BYTE_SIZE = 2, SORTING_COLUMNS = 4, FILE_OFFSET = 5, TOTAL_COMPRESSED_SIZE = 6;
-}
+} // namespace rg
 namespace cc { // ColumnChunk
 constexpr int16_t FILE_PATH = 1, FILE_OFFSET = 2, META_DATA = 3, OFFSET_INDEX_OFFSET = 4, OFFSET_INDEX_LENGTH = 5,
                   COLUMN_INDEX_OFFSET = 6, COLUMN_INDEX_LENGTH = 7, CRYPTO = 8, ENCRYPTED_METADATA = 9;
@@ -338,7 +339,7 @@ uint64_t GetU64(const std::string &s, size_t at) {
 
 } // namespace
 
-bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
+bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t column_frame_bytes) {
 	const size_t n = parquet.size();
 	if (n < 12 || parquet.compare(0, 4, "PAR1") != 0 || parquet.compare(n - 4, 4, "PAR1") != 0) {
 		return false;
@@ -462,88 +463,117 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
 
 	ColumnSplit split;
 	split.total_size = n;
-	split.minis.resize(n_cols);
+	const size_t n_groups = row_groups->elems.size();
 	for (size_t c = 0; c < n_cols; c++) {
 		const Field &field = fields[c];
-		std::string mini = "PAR1";
-		TValue groups;
-		groups.type = CT_LIST;
-		groups.elem_type = CT_STRUCT;
-		for (size_t r = 0; r < row_groups->elems.size(); r++) {
-			TValue group = row_groups->elems[r];
-			auto cols = group.Field(rg::COLUMNS);
-			cols->elems.clear();
-			int64_t byte_size = 0, compressed_size = 0;
-			uint64_t first_start = 0;
+		// Runs of row groups, one frame each: a run closes once this field's bytes in it reach column_frame_bytes
+		// (0 = one run for the whole file). A short tail joins the run before it.
+		std::vector<std::pair<size_t, size_t>> runs;
+		uint64_t run_bytes = 0;
+		size_t run_start = 0;
+		for (size_t r = 0; r < n_groups; r++) {
 			for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
-				const Range &range = ranges[r * n_leaves + leaf];
-				const uint64_t new_start = mini.size();
-				if (leaf == field.leaf_begin) {
-					first_start = new_start;
-				}
-				const int64_t shift = static_cast<int64_t>(new_start) - static_cast<int64_t>(range.start);
-				split.segments.push_back({range.start, range.length, c, new_start});
-				mini.append(parquet, range.start, range.length);
+				run_bytes += ranges[r * n_leaves + leaf].length;
+			}
+			if (column_frame_bytes != 0 && run_bytes >= column_frame_bytes && r + 1 < n_groups) {
+				runs.emplace_back(run_start, r + 1);
+				run_start = r + 1;
+				run_bytes = 0;
+			}
+		}
+		if (!runs.empty() && run_bytes < column_frame_bytes / 2) {
+			runs.back().second = n_groups;
+		} else if (n_groups > 0) {
+			runs.emplace_back(run_start, n_groups);
+		}
+		for (const auto &run : runs) {
+			const size_t run_begin = run.first, run_end = run.second;
+			const size_t mini_index = split.minis.size();
+			std::string mini = "PAR1";
+			TValue groups;
+			groups.type = CT_LIST;
+			groups.elem_type = CT_STRUCT;
+			int64_t run_rows = 0;
+			for (size_t r = run_begin; r < run_end; r++) {
+				TValue group = row_groups->elems[r];
+				auto cols = group.Field(rg::COLUMNS);
+				cols->elems.clear();
+				int64_t byte_size = 0, compressed_size = 0;
+				uint64_t first_start = 0;
+				for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
+					const Range &range = ranges[r * n_leaves + leaf];
+					const uint64_t new_start = mini.size();
+					if (leaf == field.leaf_begin) {
+						first_start = new_start;
+					}
+					const int64_t shift = static_cast<int64_t>(new_start) - static_cast<int64_t>(range.start);
+					split.segments.push_back({range.start, range.length, mini_index, new_start});
+					mini.append(parquet, range.start, range.length);
 
-				TValue chunk = leaf_chunks[leaf][r];
-				auto md = chunk.Field(cc::META_DATA);
-				for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
-					if (auto f = md->Field(id)) {
+					TValue chunk = leaf_chunks[leaf][r];
+					auto md = chunk.Field(cc::META_DATA);
+					for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
+						if (auto f = md->Field(id)) {
+							if (f->i > 0) {
+								f->i += shift;
+							}
+						}
+					}
+					md->Remove(cmd::BLOOM_FILTER_OFFSET);
+					md->Remove(cmd::BLOOM_FILTER_LENGTH);
+					if (auto f = chunk.Field(cc::FILE_OFFSET)) {
 						if (f->i > 0) {
 							f->i += shift;
 						}
 					}
-				}
-				md->Remove(cmd::BLOOM_FILTER_OFFSET);
-				md->Remove(cmd::BLOOM_FILTER_LENGTH);
-				if (auto f = chunk.Field(cc::FILE_OFFSET)) {
-					if (f->i > 0) {
-						f->i += shift;
+					for (int16_t id : {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET,
+					                   cc::COLUMN_INDEX_LENGTH}) {
+						chunk.Remove(id);
 					}
+					auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
+					byte_size += tus ? tus->i : static_cast<int64_t>(range.length);
+					compressed_size += static_cast<int64_t>(range.length);
+					cols->elems.push_back(std::move(chunk));
 				}
-				for (int16_t id : {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET,
-				                   cc::COLUMN_INDEX_LENGTH}) {
-					chunk.Remove(id);
+				if (auto rows = group.Field(rg::NUM_ROWS)) {
+					run_rows += rows->i;
 				}
-				auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
-				byte_size += tus ? tus->i : static_cast<int64_t>(range.length);
-				compressed_size += static_cast<int64_t>(range.length);
-				cols->elems.push_back(std::move(chunk));
+				group.Remove(rg::SORTING_COLUMNS);
+				group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, byte_size);
+				if (group.Field(rg::FILE_OFFSET)) {
+					group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(first_start));
+				}
+				if (group.Field(rg::TOTAL_COMPRESSED_SIZE)) {
+					group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, compressed_size);
+				}
+				groups.elems.push_back(std::move(group));
 			}
-			group.Remove(rg::SORTING_COLUMNS);
-			group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, byte_size);
-			if (group.Field(rg::FILE_OFFSET)) {
-				group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(first_start));
+			TValue m = meta;
+			m.SetInt(fmd::NUM_ROWS, CT_I64, run_rows);
+			auto ms = m.Field(fmd::SCHEMA);
+			TValue root = ms->elems[0];
+			root.SetInt(se::NUM_CHILDREN, CT_I32, 1);
+			std::vector<TValue> subtree(ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_begin),
+			                            ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_end));
+			ms->elems.clear();
+			ms->elems.push_back(std::move(root));
+			for (auto &element : subtree) {
+				ms->elems.push_back(std::move(element));
 			}
-			if (group.Field(rg::TOTAL_COMPRESSED_SIZE)) {
-				group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, compressed_size);
+			*m.Field(fmd::ROW_GROUPS) = std::move(groups);
+			if (auto mo = m.Field(fmd::COLUMN_ORDERS)) {
+				std::vector<TValue> kept(mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_begin),
+				                         mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_end));
+				mo->elems = std::move(kept);
 			}
-			groups.elems.push_back(std::move(group));
+			TWriter writer;
+			writer.WriteStruct(m);
+			mini += writer.out;
+			uint32_t len = static_cast<uint32_t>(writer.out.size());
+			mini.append(reinterpret_cast<const char *>(&len), 4);
+			mini += "PAR1";
+			split.minis.push_back(std::move(mini));
 		}
-		TValue m = meta;
-		auto ms = m.Field(fmd::SCHEMA);
-		TValue root = ms->elems[0];
-		root.SetInt(se::NUM_CHILDREN, CT_I32, 1);
-		std::vector<TValue> subtree(ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_begin),
-		                            ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_end));
-		ms->elems.clear();
-		ms->elems.push_back(std::move(root));
-		for (auto &element : subtree) {
-			ms->elems.push_back(std::move(element));
-		}
-		*m.Field(fmd::ROW_GROUPS) = std::move(groups);
-		if (auto mo = m.Field(fmd::COLUMN_ORDERS)) {
-			std::vector<TValue> kept(mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_begin),
-			                         mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_end));
-			mo->elems = std::move(kept);
-		}
-		TWriter writer;
-		writer.WriteStruct(m);
-		mini += writer.out;
-		uint32_t len = static_cast<uint32_t>(writer.out.size());
-		mini.append(reinterpret_cast<const char *>(&len), 4);
-		mini += "PAR1";
-		split.minis[c] = std::move(mini);
 	}
 	// Everything not inside a column chunk is a raw piece.
 	uint64_t pos = 0;

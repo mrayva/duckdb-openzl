@@ -626,8 +626,8 @@ openzl_decompressed_chunks()` returns the process-wide count of chunk decompress
 `CONTAINER_VERSION 2` writes one frame per chunk instead, about 1% smaller). Each
 chunk is split into one single-column parquet file per column -- that column's chunks from every row group, byte for byte,
 behind a generated one-column footer -- and each is compressed separately, so a query decompresses only the columns it
-reads. The original parquet bytes are served (and `openzl_decompress` reassembles them) exactly. Same NBBO day, 32MB
-chunks, 4 threads, best of 3:
+reads. The original parquet bytes are served (and `openzl_decompress` reassembles them) exactly. Same NBBO day with
+typed columns (`openzl_promote(..., fixed_width := true)`), 32MB chunks, 4 threads, best of 3:
 
 | Query | version 2 | version 3 |
 |---|---|---|
@@ -649,6 +649,28 @@ of 4.6s. Nested columns split per top-level column: a struct, list or map keeps 
 its neighbour's frame through DuckDB's 1MB read-ahead.) Chunks written with `TRAINED_COMPRESSOR` are stored as one
 frame, as in version 2.
 Version 3 archives need v0.1.0 or later to read. `openzl_decompressed_chunks()` counts one per column frame.
+
+**Column frames per run of row groups** (after v0.1.0; `openzl_column_frame_bytes` / `COLUMN_FRAME_BYTES`, default 1MiB).
+A column's frame covers consecutive row groups only until it holds about 1MiB, so when row-group statistics rule out
+most of a chunk, a query decompresses only the frames of the row groups it reads -- the same skipping parquet does. Small
+columns and small row groups still compress in large frames (the size is counted per column), and `0` gives one frame per
+column per chunk as in v0.1.0. Same typed NBBO day (sorted by symbol, 160 row groups of 122880 rows), 4 threads, best
+of 3:
+
+| Query | one frame per column per chunk | 1MiB frames (default) | zstd parquet |
+|---|---|---|---|
+| `WHERE Symbol = 'AAPL'` | 0.015s | **0.012s** | 0.006s |
+| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` (6% of rows) | 0.020s | **0.018s** | 0.007s |
+| `WHERE Time BETWEEN ...` (no row group skipped) | 0.231s | **0.156s** | 0.150s |
+| `sum(Bid_Price)` | 0.058s | **0.046s** | 0.021s |
+| all 30 columns hashed | 2.66s | 2.53s | 0.78s |
+| size | 312.3MB | **307.6MB** (-1.5%) | 394.7MB |
+| write | 8.6s | 8.0s | 3.8s |
+
+Smaller frames also spread a single column over more scan threads, which is most of the gain on the unfiltered queries.
+With 2048-row row groups (2M rows), the size-based runs keep the archive as small as whole-chunk frames (36.7MB vs
+37.3MB) at the same write speed, where one frame per row group would be 27% larger and 17x slower to write. The archive
+layout is unchanged, so v0.1.0 reads these archives.
 
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
@@ -672,9 +694,9 @@ fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chu
 (`main`'s older OpenZL reads frame format versions up to 27; this one writes 28 by default.) Checked by hand against both
 builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
 
-What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads for a
-whole chunk (all of its row groups), where parquet can skip single row groups and pages inside it; writes are slower than
-zstd parquet; and no engine besides DuckDB-with-this-extension reads `.zl`.
+What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
+frames of about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; full scans and
+writes are slower than zstd parquet; and no engine besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 
@@ -737,3 +759,9 @@ make
 Produces `./build/release/extension/openzl/openzl.duckdb_extension`, loadable
 via `LOAD '<path>';` in an `-unsigned`-launched DuckDB (it isn't signed). Prebuilt binaries are on the
 [releases page](https://github.com/mrayva/duckdb-openzl/releases).
+
+Tests: `./build/release/test/unittest "test/sql/*"`. `test/sql/openzl_fuzz.test` corrupts archives (single overwritten
+bytes in the headers, the index and footers or anywhere, and truncations) and requires every read to either succeed or
+fail with a clean error -- never a crash or an internal error. A larger run of the same mutations (400 archives, 2000
+reads) gave no wrong results either: every read that succeeded returned the original data. The suite also passes under
+AddressSanitizer (`make debug`, then run with `ASAN_OPTIONS=detect_leaks=0`).

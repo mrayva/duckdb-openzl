@@ -457,16 +457,16 @@ statement ok
 CREATE TABLE big_txt AS SELECT range AS a, md5(range::VARCHAR) AS b, md5((range * 7)::VARCHAR) AS c FROM range(1500000);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_auto_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0);
+COPY big_txt TO '__TEST_DIR__/openzl_auto_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, COLUMN_FRAME_BYTES 0);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_explicit_20m.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 20000000);
+COPY big_txt TO '__TEST_DIR__/openzl_explicit_20m.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, COLUMN_FRAME_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 20000000);
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_no_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 0);
+COPY big_txt TO '__TEST_DIR__/openzl_no_chunk.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, COLUMN_FRAME_BYTES 0, PARQUET_CHUNK_SIZE_BYTES 0);
 
 # The default is exactly 20MB chunking, and it really differs from none for an
-# input bigger than one chunk. (CHUNK_SIZE_BYTES 0: one table-level chunk, so the bytes don't depend on
+# input bigger than one chunk (COLUMN_FRAME_BYTES 0: whole-chunk column frames, so a frame exceeds 20MB). (CHUNK_SIZE_BYTES 0: one table-level chunk, so the bytes don't depend on
 # where parallel scans put the chunk boundaries.)
 query II
 SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_auto_chunk.zl')) =
@@ -487,7 +487,7 @@ statement ok
 SET openzl_parquet_chunk_bytes = 0;
 
 statement ok
-COPY big_txt TO '__TEST_DIR__/openzl_setting_no_chunk.zl' (FORMAT OPENZL);
+COPY big_txt TO '__TEST_DIR__/openzl_setting_no_chunk.zl' (FORMAT OPENZL, COLUMN_FRAME_BYTES 0);
 
 statement ok
 RESET openzl_parquet_chunk_bytes;
@@ -799,7 +799,7 @@ CREATE TABLE v3src AS SELECT range AS a, range % 7 AS b, md5(range::VARCHAR) AS 
     CASE WHEN range % 5 = 0 THEN NULL ELSE range::VARCHAR END AS e FROM range(300000);
 
 statement ok
-COPY v3src TO '__TEST_DIR__/openzl_v3.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 5000000, CONTAINER_VERSION 3);
+COPY v3src TO '__TEST_DIR__/openzl_v3.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 5000000, CONTAINER_VERSION 3, COLUMN_FRAME_BYTES 0);
 
 query I
 SELECT openzl_chunk_count('__TEST_DIR__/openzl_v3.zl') > 1;
@@ -959,6 +959,116 @@ query II
 SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2_write.zl');
 ----
 1000	499500
+
+# ---- container version 3: column frames per run of row groups (COLUMN_FRAME_BYTES) ----
+
+# A table sorted by k, 20 row groups in one chunk; k and v hold 80KB per row group, so with COLUMN_FRAME_BYTES 50000
+# each row group of k and v gets its own frame (the small constant column s keeps one frame for the chunk).
+statement ok
+CREATE TABLE rgf AS SELECT range AS k, range * 3 AS v, 'x' AS s, [range, range + 1] AS l FROM range(200000);
+
+statement ok
+COPY rgf TO '__TEST_DIR__/openzl_rgf.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, ROW_GROUP_SIZE 10000, COLUMN_FRAME_BYTES 50000);
+
+query I
+SELECT count(*) FROM (SELECT * FROM rgf EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_rgf.zl'));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_openzl('__TEST_DIR__/openzl_rgf.zl') EXCEPT ALL SELECT * FROM rgf);
+----
+0
+
+# Reading k and v whole: one frame per row group each.
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(k + v) FROM read_openzl('__TEST_DIR__/openzl_rgf.zl');
+----
+79999600000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+40
+
+# A filter that row-group statistics narrow to one row group decompresses only that row group's frames.
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query II
+SELECT count(*), sum(v) FROM read_openzl('__TEST_DIR__/openzl_rgf.zl') WHERE k BETWEEN 120000 AND 120099;
+----
+100	36014850
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) <= 4;
+----
+true
+
+# Whole-chunk frames (COLUMN_FRAME_BYTES 0) read the same rows, with one frame per column.
+statement ok
+COPY rgf TO '__TEST_DIR__/openzl_rgf0.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, ROW_GROUP_SIZE 10000, COLUMN_FRAME_BYTES 0);
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(k + v) FROM read_openzl('__TEST_DIR__/openzl_rgf0.zl');
+----
+79999600000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+2
+
+# Every frame size round-trips, down to one byte (one frame per row group for every column).
+statement ok
+COPY rgf TO '__TEST_DIR__/openzl_rgf1.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, ROW_GROUP_SIZE 10000, COLUMN_FRAME_BYTES 1);
+
+query I
+SELECT count(*) FROM (SELECT * FROM rgf EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_rgf1.zl'));
+----
+0
+
+# The setting applies to COPY and to openzl:// writes, which reassemble exactly.
+statement ok
+SET openzl_column_frame_bytes = 50000;
+
+statement ok
+COPY rgf TO 'openzl://__TEST_DIR__/openzl_rgf_fs.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 10000);
+
+statement ok
+RESET openzl_column_frame_bytes;
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(k) FROM read_parquet('openzl://__TEST_DIR__/openzl_rgf_fs.zl');
+----
+19999900000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+20
+
+statement ok
+SELECT openzl_decompress('__TEST_DIR__/openzl_rgf_fs.zl', '__TEST_DIR__/openzl_rgf_fs.parquet');
+
+query I
+SELECT count(*) FROM (SELECT * FROM rgf EXCEPT ALL SELECT * FROM read_parquet('__TEST_DIR__/openzl_rgf_fs.parquet'));
+----
+0
+
+statement error
+COPY rgf TO '__TEST_DIR__/openzl_rgf_bad.zl' (FORMAT OPENZL, COLUMN_FRAME_BYTES -1);
+----
+COLUMN_FRAME_BYTES must be >= 0
 
 # ---- writer parity: PARTITION_BY, FILE_SIZE_BYTES ----
 

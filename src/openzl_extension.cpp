@@ -811,6 +811,8 @@ struct OpenzlCopyBindData : public FunctionData {
 	int container_version = openzl_bridge::kDefaultContainerVersion;
 	// Chunks compressed concurrently (openzl_compress_threads / COMPRESS_THREADS), while the next chunk stages.
 	idx_t compress_threads = 1;
+	// Container version 3: a column frame covers row groups until it holds this many bytes (0 = the whole chunk).
+	idx_t column_frame_bytes = openzl_bridge::kDefaultColumnFrameBytes;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto result = make_uniq<OpenzlCopyBindData>();
@@ -825,6 +827,7 @@ struct OpenzlCopyBindData : public FunctionData {
 		result->fallback_to_generic = fallback_to_generic;
 		result->container_version = container_version;
 		result->compress_threads = compress_threads;
+		result->column_frame_bytes = column_frame_bytes;
 		return std::move(result);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -836,7 +839,8 @@ struct OpenzlCopyBindData : public FunctionData {
 		       graph.format_version == other.graph.format_version && graph.profile == other.graph.profile &&
 		       graph.parquet_chunk_bytes == other.graph.parquet_chunk_bytes &&
 		       graph.permissive == other.graph.permissive && fallback_to_generic == other.fallback_to_generic &&
-		       container_version == other.container_version && compress_threads == other.compress_threads;
+		       container_version == other.container_version && compress_threads == other.compress_threads &&
+		       column_frame_bytes == other.column_frame_bytes;
 	}
 };
 
@@ -965,6 +969,21 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 			throw BinderException("CONTAINER_VERSION must be 1, 2 or 3");
 		}
 	}
+	{
+		Value v;
+		int64_t frame_bytes = static_cast<int64_t>(openzl_bridge::kDefaultColumnFrameBytes);
+		if (context.TryGetCurrentSetting("openzl_column_frame_bytes", v) && !v.IsNull()) {
+			frame_bytes = v.GetValue<int64_t>();
+		}
+		auto cfb_it = input.info.options.find("column_frame_bytes");
+		if (cfb_it != input.info.options.end() && !cfb_it->second.empty()) {
+			frame_bytes = cfb_it->second[0].GetValue<int64_t>();
+		}
+		if (frame_bytes < 0) {
+			throw BinderException("COLUMN_FRAME_BYTES must be >= 0 (0 = one frame per column per chunk)");
+		}
+		result->column_frame_bytes = static_cast<idx_t>(frame_bytes);
+	}
 	auto fb_it = input.info.options.find("fallback_to_generic");
 	if (fb_it != input.info.options.end() && !fb_it->second.empty()) {
 		result->fallback_to_generic = fb_it->second[0].GetValue<bool>();
@@ -1030,7 +1049,7 @@ static std::string CompressChunkWithFallback(const OpenzlCopyBindData &bind_data
 static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std::string &canonical_bytes) {
 	if (bind_data.container_version == 3 && bind_data.trained_compressor_path.empty()) {
 		openzl_bridge::ColumnSplit split;
-		if (openzl_bridge::SplitParquetColumns(canonical_bytes, split)) {
+		if (openzl_bridge::SplitParquetColumns(canonical_bytes, split, bind_data.column_frame_bytes)) {
 			// The columns compress in parallel (compress_threads at a time): a single chunk -- or the last one, with
 			// nothing left to overlap with -- doesn't wait on one core.
 			return openzl_bridge::CompressColumnsToBundle(
@@ -1490,6 +1509,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "threads, while the next chunk is staged. 0 (default) = automatic (up to 4). Each one "
 	                          "in flight holds about 4x CHUNK_SIZE_BYTES of memory.",
 	                          LogicalType::BIGINT, Value::BIGINT(0));
+	config.AddExtensionOption(
+	    "openzl_column_frame_bytes",
+	    "Container version 3: each column's OpenZL frame covers consecutive parquet row groups "
+	    "until it holds this many bytes, so a query whose filter rules out row groups skips their "
+	    "frames. Default 1MiB; 0 = one frame per column per chunk.",
+	    LogicalType::BIGINT, Value::BIGINT(static_cast<int64_t>(openzl_bridge::kDefaultColumnFrameBytes)));
 	config.AddExtensionOption("openzl_cache_bytes",
 	                          "Keep the most recently decompressed archive chunks in memory across queries, up to "
 	                          "this many bytes (process-wide). 0 (default) = no cache: each query decompresses again.",

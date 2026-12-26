@@ -1,0 +1,91 @@
+# name: test/sql/openzl_fuzz.test
+# description: corrupted archives (single overwritten bytes, truncations) fail with a clean error or read without one;
+# group: [sql]
+
+#              never a crash or an internal error
+
+require openzl
+
+require parquet
+
+# Two archives: a multi-chunk COPY archive (container version 3, column frames per row group, nested columns) and a
+# single-chunk openzl:// archive.
+statement ok
+CREATE TABLE fz AS SELECT range AS k, range % 97 AS v, md5(range::VARCHAR)[1:6] AS s, [range, range + 1] AS l,
+    {'x': range, 'y': [range % 5]} AS st FROM range(30000);
+
+statement ok
+COPY fz TO '__TEST_DIR__/fuzz_src.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 300000, ROW_GROUP_SIZE 4000, COLUMN_FRAME_BYTES 10000);
+
+statement ok
+COPY fz TO 'openzl://__TEST_DIR__/fuzz_fs_src.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 4000);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/fuzz_src.zl') > 1;
+----
+true
+
+statement ok
+CREATE TABLE src AS SELECT 'c' AS which, content FROM read_blob('__TEST_DIR__/fuzz_src.zl')
+    UNION ALL SELECT 'f', content FROM read_blob('__TEST_DIR__/fuzz_fs_src.zl');
+
+# Case i: i % 4 picks the area -- 0: the first 512 bytes (container and bundle headers), 1: the last 4096 bytes (the
+# container index and stored footers), 2: anywhere, 3: truncation. The byte written alternates 0x00 / 0xFF.
+statement ok
+CREATE MACRO mutated(blob_content, i) AS (
+    WITH p AS (SELECT octet_length(blob_content) AS n, hash(i * 7919 + 17) AS h)
+    SELECT CASE
+        WHEN i % 4 = 3 THEN blob_content[1:(h % n)::BIGINT]
+        ELSE (WITH q AS (SELECT CASE i % 4
+                     WHEN 0 THEN 1 + h % least(n, 512)
+                     WHEN 1 THEN greatest(1, n - (h % least(n, 4096))::BIGINT)
+                     ELSE 1 + h % n END::BIGINT AS pos)
+              SELECT blob_content[1:pos - 1] || CASE WHEN i % 8 < 4 THEN '\x00'::BLOB ELSE '\xFF'::BLOB END ||
+                     blob_content[pos + 1:] FROM q)
+    END FROM p);
+
+loop i 0 160
+
+statement ok
+COPY (SELECT mutated(content, {i}) AS content FROM src WHERE which = 'c') TO '__TEST_DIR__/fuzz_c.zl' (FORMAT blob);
+
+statement maybe
+SELECT count(*), sum(k), sum(len(l)), sum(st.x), max(s) FROM read_openzl('__TEST_DIR__/fuzz_c.zl');
+----
+<!REGEX>:.*INTERNAL.*
+
+statement maybe
+SELECT sum(v) FROM read_openzl('__TEST_DIR__/fuzz_c.zl') WHERE k BETWEEN 9000 AND 9100;
+----
+<!REGEX>:.*INTERNAL.*
+
+statement maybe
+SELECT openzl_chunk_count('__TEST_DIR__/fuzz_c.zl');
+----
+<!REGEX>:.*INTERNAL.*
+
+statement ok
+COPY (SELECT mutated(content, {i}) AS content FROM src WHERE which = 'f') TO '__TEST_DIR__/fuzz_f.zl' (FORMAT blob);
+
+statement maybe
+SELECT count(*), sum(k), sum(st.x) FROM read_parquet('openzl://__TEST_DIR__/fuzz_f.zl');
+----
+<!REGEX>:.*INTERNAL.*
+
+statement maybe
+SELECT openzl_decompress('__TEST_DIR__/fuzz_f.zl', '__TEST_DIR__/fuzz_f.parquet');
+----
+<!REGEX>:.*INTERNAL.*
+
+endloop
+
+# The database is still usable (an internal error would have invalidated it), and the originals still read.
+query III
+SELECT count(*), sum(k), sum(st.x) FROM read_openzl('__TEST_DIR__/fuzz_src.zl');
+----
+30000	449985000	449985000
+
+query I
+SELECT count(*) FROM read_parquet('openzl://__TEST_DIR__/fuzz_fs_src.zl');
+----
+30000

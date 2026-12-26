@@ -372,6 +372,10 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		    v.GetValue<int64_t>() > 0) {
 			s.compress_threads = static_cast<size_t>(v.GetValue<int64_t>());
 		}
+		if (FileOpener::TryGetCurrentSetting(opener, "openzl_column_frame_bytes", v) && !v.IsNull() &&
+		    v.GetValue<int64_t>() >= 0) {
+			s.column_frame_bytes = static_cast<size_t>(v.GetValue<int64_t>());
+		}
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_parquet_chunk_bytes", v) && !v.IsNull()) {
 			auto bytes = v.GetValue<int64_t>();
 			s.graph.parquet_chunk_bytes =
@@ -477,7 +481,7 @@ void OpenzlFileHandle::Close() {
 		// Container version 3: one frame per parquet column (see openzl_columns.hpp); anything that can't be split
 		// (not parquet, encrypted, ...) is stored as one frame below.
 		openzl_bridge::ColumnSplit split;
-		if (openzl_bridge::SplitParquetColumns(*write_buffer, split)) {
+		if (openzl_bridge::SplitParquetColumns(*write_buffer, split, write_settings.column_frame_bytes)) {
 			try {
 				size_t threads = write_settings.compress_threads;
 				if (threads == 0) {
