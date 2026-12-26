@@ -657,7 +657,9 @@ The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE
 previous `duckdb-2.0` release (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by `main` (`6810e4859b`, DuckDB
 1.5.6), from `test/data/`. The other way round, earlier builds can't read container versions 2 and 3, and `main`'s older OpenZL
 reads frame format versions up to 27 while this one writes 28 by default: for an archive that `main` must read, write
-`(FORMAT OPENZL, CONTAINER_VERSION 1, FORMAT_VERSION 27)`; for the previous `duckdb-2.0` release, `CONTAINER_VERSION 2`.
+`(FORMAT OPENZL, CONTAINER_VERSION 1, FORMAT_VERSION 27)`; for the previous `duckdb-2.0` release (same OpenZL),
+`CONTAINER_VERSION 1`. Checked by hand against both releases: they read those archives, and reject newer containers
+with an error (a misleading "Corrupt OpenZL compressed frame", but no crash).
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads for a
 whole chunk (all of its row groups), where parquet can skip single row groups and pages inside it; writes are slower than
