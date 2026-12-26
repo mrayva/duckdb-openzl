@@ -390,6 +390,13 @@ Two build gotchas worth knowing if you touch this again:
   compression and all reads work. None of it reproduces on Linux: clean under AddressSanitizer and valgrind, and with a
   512KB stack; 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help on Windows. CI
   runs those tests (`test/sql/openzl_training_levels.test`) everywhere except Windows.
+- **Windows (MinGW): FLOAT/DOUBLE columns compress with the serial graph.** On the MinGW build, OpenZL's parquet graph
+  segfaults compressing non-integer DOUBLE columns (every time, independent of threads, stack size, `-O0` and container
+  version; clean on Linux and macOS and under AddressSanitizer). So with container version 3 (the default) the MinGW
+  build compresses each FLOAT/DOUBLE column with the generic serial graph instead. Those columns compress less well than
+  on other platforms; the archives read anywhere. Container versions 1-2 can't do that per column, so don't use them on
+  Windows for tables with FLOAT/DOUBLE columns. A `FORMAT_VERSION` below 24 on such a table is an error there (the
+  serial graph needs 24+). Storing the values as DECIMAL keeps them on the parquet graph.
 - **OpenZL parquet graph overrun (patched).** A one-element heap overrun when a parquet segment holds only data pages
   (meta/openzl#1447) is fixed by `patches/openzl-parquet-graph-tags-bound.patch`, applied like the patch below.
 - **Compression size ceiling (root-caused, patched, guard still conservative).**

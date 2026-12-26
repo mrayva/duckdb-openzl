@@ -1096,8 +1096,9 @@ static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std:
 			// The columns compress in parallel (compress_threads at a time): a single chunk -- or the last one, with
 			// nothing left to overlap with -- doesn't wait on one core.
 			return openzl_bridge::CompressColumnsToBundle(
-			    split, bind_data.compress_threads, [&](const std::string &mini, bool has_dictionary) {
-				    if (has_dictionary) {
+			    split, bind_data.compress_threads, [&](const std::string &mini, bool has_dictionary, bool has_float) {
+				    if (openzl_bridge::ColumnUsesSerialGraph(has_dictionary, has_float,
+				                                             bind_data.graph.format_version)) {
 					    auto graph = bind_data.graph;
 					    graph.profile = "serial";
 					    return openzl_bridge::CompressParquetBytesToString(mini, "", bind_data.compression_level,
