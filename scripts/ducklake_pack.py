@@ -30,7 +30,9 @@ class Duck:
         self.pre = f"LOAD {sq(ext)}; SET memory_limit={sq(memory)}; SET threads={threads}; SET openzl_max_compress_bytes=8000000000; "
 
     def run(self, sql, csv_out=True):
-        p = subprocess.run([DUCK, "-unsigned", "-csv", "-c", self.pre + sql], capture_output=True, text=True)
+        # Without AI_AGENT: DuckDB 2.0's CLI switches to agent output mode when it is set and stdout is not a terminal.
+        env = {k: v for k, v in os.environ.items() if k != "AI_AGENT"}
+        p = subprocess.run([DUCK, "-unsigned", "-csv", "-c", self.pre + sql], capture_output=True, text=True, env=env)
         if p.returncode != 0:
             raise RuntimeError((p.stderr or p.stdout).strip().split("\n")[0][:400])
         if not csv_out:
@@ -88,6 +90,9 @@ def fingerprint(duck, path):
     return tuple(r[0])
 
 
+CONTAINER_VERSION = 0  # 0 = the extension's default (openzl_container_version)
+
+
 def pack_one(duck, f, keep_tmp=False):
     src = f["path"]
     zl = re.sub(r"\.parquet$", "", src) + ".zl"
@@ -96,12 +101,14 @@ def pack_one(duck, f, keep_tmp=False):
         return f, None, "skipped: nested columns or missing field_ids"
     fid_sql = "{" + ", ".join(f"{sq(k)}: {v}" for k, v in ids.items()) + "}"
     duck.run(f"COPY (SELECT * FROM read_parquet({sq(src)}, file_row_number = false)) TO {sq(zl)} "
-             f"(FORMAT OPENZL, FIELD_IDS {fid_sql}, CHUNK_SIZE_BYTES 0);", csv_out=False)
+             f"(FORMAT OPENZL, FIELD_IDS {fid_sql}, CHUNK_SIZE_BYTES 0"
+             + (f", CONTAINER_VERSION {CONTAINER_VERSION}" if CONTAINER_VERSION else "") + ");", csv_out=False)
     a, b = fingerprint(duck, src), fingerprint(duck, "openzl://" + zl)
     if a != b:
         os.remove(zl)
         return f, None, f"verification FAILED (source {a} vs archive {b})"
-    with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tmp:
+    # Next to the archive, not in the system temp dir: the file is as large as the canonical parquet (often a /tmp tmpfs).
+    with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False, dir=os.path.dirname(zl) or ".") as tmp:
         tmp_path = tmp.name
     try:
         duck.run(f"SELECT openzl_decompress({sq(zl)}, {sq(tmp_path)});", csv_out=False)
@@ -123,11 +130,17 @@ def main():
     ap.add_argument("--memory", default="8GB", help="memory_limit per worker")
     ap.add_argument("--threads", type=int, default=2, help="threads per worker")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--container-version", type=int, default=0,
+                    help="archive container version (3 = per-column frames: queries decompress only the columns they "
+                         "read); default: the extension's openzl_container_version")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    global CONTAINER_VERSION
+    CONTAINER_VERSION = a.container_version
     if not (a.meta or a.meta_attach):
         ap.error("--meta or --meta-attach required")
-    meta_attach = (a.meta_attach or f"ATTACH {sq(a.meta)} AS meta;") + " "
+    # TYPE duckdb: DuckDB 2.0 warns on stdout (breaking the CSV parse) when a DuckLake catalog is attached as a plain file.
+    meta_attach = (a.meta_attach or f"ATTACH {sq(a.meta)} AS meta (TYPE duckdb);") + " "
     duck = Duck(a.ext, a.memory, a.threads)
 
     files = [f for f in list_files(duck, meta_attach) if f["fmt"] == "parquet" and not f["path"].startswith("openzl://")]

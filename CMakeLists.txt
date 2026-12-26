@@ -64,35 +64,50 @@ set(OPENZL_INSTALL
 # OpenZL's own zstd headers so they win.
 include_directories(BEFORE third_party/openzl/deps/zstd/lib)
 
-# Local patch to the vendored OpenZL (we can't push to meta/openzl, and a commit
-# inside the submodule wouldn't exist on any remote a fresh clone could fetch):
-# fixes the parquet lexer's token-scratch overallocation that crashed any
-# multi-GB input -- see patches/openzl-parquet-token-bound.patch and the
-# README's "Known limitations". Applied idempotently at configure time: `git
-# apply --check --reverse` succeeds only if it's already applied.
+# Local patches to the vendored OpenZL (we can't push to meta/openzl, and a
+# commit inside the submodule wouldn't exist on any remote a fresh clone could
+# fetch). openzl-parquet-token-bound.patch fixes the parquet lexer's
+# token-scratch overallocation that crashed any multi-GB input (see the README's
+# "Known limitations"). openzl-parquet-graph-tags-bound.patch fixes a
+# one-element heap overrun in the parquet graph when a segment holds only data
+# pages (found with AddressSanitizer). Applied idempotently at configure time:
+# `git apply --check --reverse` succeeds only if a patch is already applied.
 set(OPENZL_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openzl)
-set(OPENZL_PARQUET_PATCH
-    ${CMAKE_CURRENT_SOURCE_DIR}/patches/openzl-parquet-token-bound.patch)
-execute_process(
-  COMMAND git apply --check --reverse ${OPENZL_PARQUET_PATCH}
-  WORKING_DIRECTORY ${OPENZL_SRC_DIR}
-  RESULT_VARIABLE OPENZL_PATCH_ALREADY_APPLIED
-  OUTPUT_QUIET ERROR_QUIET)
-if(NOT OPENZL_PATCH_ALREADY_APPLIED EQUAL 0)
+foreach(OPENZL_PATCH_NAME openzl-parquet-token-bound.patch
+                          openzl-parquet-graph-tags-bound.patch)
+  set(OPENZL_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/patches/${OPENZL_PATCH_NAME})
   execute_process(
-    COMMAND git apply ${OPENZL_PARQUET_PATCH}
+    COMMAND git apply --check --reverse ${OPENZL_PATCH}
     WORKING_DIRECTORY ${OPENZL_SRC_DIR}
-    RESULT_VARIABLE OPENZL_PATCH_RESULT
-    ERROR_VARIABLE OPENZL_PATCH_ERROR)
-  if(NOT OPENZL_PATCH_RESULT EQUAL 0)
-    message(
-      FATAL_ERROR
-        "Failed to apply ${OPENZL_PARQUET_PATCH} to the vendored OpenZL "
-        "(is third_party/openzl at the pinned commit?): ${OPENZL_PATCH_ERROR}")
+    RESULT_VARIABLE OPENZL_PATCH_ALREADY_APPLIED
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT OPENZL_PATCH_ALREADY_APPLIED EQUAL 0)
+    execute_process(
+      COMMAND git apply ${OPENZL_PATCH}
+      WORKING_DIRECTORY ${OPENZL_SRC_DIR}
+      RESULT_VARIABLE OPENZL_PATCH_RESULT
+      ERROR_VARIABLE OPENZL_PATCH_ERROR)
+    if(NOT OPENZL_PATCH_RESULT EQUAL 0)
+      message(
+        FATAL_ERROR
+          "Failed to apply ${OPENZL_PATCH} to the vendored OpenZL "
+          "(is third_party/openzl at the pinned commit?): ${OPENZL_PATCH_ERROR}"
+      )
+    endif()
   endif()
-endif()
+endforeach()
 
 add_subdirectory(third_party/openzl EXCLUDE_FROM_ALL)
+
+# DuckDB's debug build defines DEBUG=1, which breaks OpenZL's logging macros
+# (ZL_LOG(DEBUG, ...) becomes ZL_LOG_LVL_1). Undefine it for OpenZL's own
+# targets only.
+foreach(OZL_TGT openzl openzl_cpp custom_parsers parquet_graph
+                shared_components)
+  if(TARGET ${OZL_TGT})
+    target_compile_options(${OZL_TGT} PRIVATE -UDEBUG)
+  endif()
+endforeach()
 
 # ---- Training support (openzl::training::train()) ----
 # OpenZL's own tools/training/ subsystem (clustering/ACE/dict trainers) is only
@@ -128,9 +143,11 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "-std=c++17")
 target_link_libraries(openzl_training PUBLIC openzl openzl_cpp custom_parsers)
 add_dependencies(openzl_training openzl openzl_cpp custom_parsers)
+target_compile_options(openzl_training PRIVATE -UDEBUG) # see above
 
-set(EXTENSION_SOURCES src/openzl_extension.cpp src/openzl_bridge.cpp
-                      src/openzl_train_bridge.cpp src/openzl_file_system.cpp)
+set(EXTENSION_SOURCES
+    src/openzl_extension.cpp src/openzl_bridge.cpp src/openzl_train_bridge.cpp
+    src/openzl_file_system.cpp src/openzl_columns.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

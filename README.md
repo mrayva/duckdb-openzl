@@ -7,7 +7,8 @@ Parquet files.
 This repository is based on https://github.com/duckdb/extension-template.
 
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
-> `main` stays on DuckDB 1.5.x (`v1.5.6`). API changes handled: `Identifier` for column and option names,
+> `main` stays on DuckDB 1.5.x (`v1.5.6`) and is maintenance-only: bug fixes and 1.5.x patch bumps, no new features.
+> API changes handled: `Identifier` for column and option names,
 > `Connection::Submit` + `QueryResultStream` instead of `SendQuery`, `BaseQueryResult::GetTypes()/GetNames()`. CI (format, tidy
 > and the extension build on every platform) passes.
 
@@ -588,11 +589,11 @@ Pass-through options: `hive_partitioning`, `filename`, `union_by_name`, `file_ro
 `binary_as_string`. For a chunked archive, `filename` names the chunk (`<archive>#chunk=N`). Reading one chunk of a remote
 archive fetches only the container's head, trailer and index (three small range reads) plus that chunk's bytes.
 
-**Container version 2** (the default since this release; `openzl_container_version` / `CONTAINER_VERSION 1` writes the
-earlier layout) keeps each chunk's parquet footer uncompressed in the archive and hands its size to DuckDB's parquet reader.
+**Container version 2** (`CONTAINER_VERSION 2`; `CONTAINER_VERSION 1` writes the earliest layout) keeps each chunk's
+parquet footer uncompressed in the archive and hands its size to DuckDB's parquet reader.
 DuckDB then plans from the metadata -- schema, row counts, row-group statistics -- without decompressing anything, and
 decompresses a chunk only when it reads that chunk's data pages. `openzl://` writes (DuckLake's data files) are
-single-chunk version-2 containers too. Measured on a 19.6M-row NBBO day (30 columns, 310MB archive, 4 threads):
+single-chunk containers too. Measured on a 19.6M-row NBBO day (30 columns, 310MB archive, 4 threads):
 
 | Query | zstd parquet | version 1, 256MB chunks | version 2, 32MB chunks |
 |---|---|---|---|
@@ -605,6 +606,27 @@ Smaller chunks are what let row-group statistics skip work and let scan threads 
 so `openzl_chunk_size_bytes` now defaults to 32MB (was 256MB): +0.75% size on that table. `SELECT
 openzl_decompressed_chunks()` returns the process-wide count of chunk decompressions, to see what a query really touched.
 
+**Container version 3: per-column reads** (the default since this release; `openzl_container_version` /
+`CONTAINER_VERSION 2` writes one frame per chunk instead, about 1% smaller). Each
+chunk is split into one single-column parquet file per column -- that column's chunks from every row group, byte for byte,
+behind a generated one-column footer -- and each is compressed separately, so a query decompresses only the columns it
+reads. The original parquet bytes are served (and `openzl_decompress` reassembles them) exactly. Same NBBO day, 32MB
+chunks, 4 threads, best of 3:
+
+| Query | version 2 | version 3 |
+|---|---|---|
+| `count(*)` | 0.008s | 0.008s |
+| `WHERE Symbol = 'AAPL'` | 0.083s | **0.030s** |
+| `sum(Bid_Price)` | 1.04s | **0.071s** |
+| `WHERE Time > '195500'` (every chunk qualifies) | 1.03s | **0.19s** |
+| 3 columns, `GROUP BY Symbol` | 1.07s | **0.19s** |
+| all 30 columns hashed | 2.59s | 2.54s |
+| size | 308.5MB | 312.2MB (+1.2%) |
+| write | 13.1s | 15.8s |
+
+Nested columns (lists, structs, maps) and chunks written with `TRAINED_COMPRESSOR` are stored as one frame, as in version 2.
+Version 3 archives need this release or later to read. `openzl_decompressed_chunks()` counts one per column frame.
+
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
@@ -613,9 +635,14 @@ staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; 
 The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet
 (`FILE_SIZE_BYTES` is approximate: files rotate on chunk boundaries, sized from the archive's compression ratio so far).
 
-What still differs from plain parquet: every reader needs this extension; reading any column of a chunk decompresses the
-whole chunk (compressing each column separately would allow column-only reads, measured at +2.8% size on NBBO, but needs a
-parquet-footer rewriter and is not implemented); and no engine besides DuckDB-with-this-extension reads `.zl`.
+**Compatibility.** This release reads archives written by earlier releases: the tests read fixtures written by the
+previous `duckdb-2.0` release (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by `main` (`6810e4859b`, DuckDB
+1.5.6), from `test/data/`. The other way round, earlier builds can't read container versions 2 and 3, and `main`'s older OpenZL
+reads frame format versions up to 27 while this one writes 28 by default: for an archive that `main` must read, write
+`(FORMAT OPENZL, CONTAINER_VERSION 1, FORMAT_VERSION 27)`; for the previous `duckdb-2.0` release, `CONTAINER_VERSION 2`.
+
+What still differs from plain parquet: every reader needs this extension; nested columns are not split per column (reading
+any of them decompresses the whole chunk); and no engine besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 
@@ -639,6 +666,25 @@ so `openzl://` paths work there. Two routes, both measured on a 30M-row BBO slic
   (DuckLake files run up to ~540MB). Small files that are not canonical parquet (DuckLake's delete files, up to 64MB) fall
   back to the generic graph instead of failing; a larger non-canonical file is an error. With `SET openzl_profile =
   'serial'` any bytes are accepted (unpatched DuckLake works, but compresses much worse than zstd: 475MB on the slice).
+
+**Keep DuckLake files small, and use container version 3.** DuckLake addresses whole data files, so Route A packs each file
+as one chunk; with container version 2 a query that reads any of a file's data decompresses all of it, and only metadata
+(`count(*)` comes from the catalog, and footers are stored uncompressed) is free. Container version 3 (the
+default, for both `ducklake_pack.py` and Route B) decompresses only the columns a query reads, and smaller files let DuckLake prune *files* by their statistics. Measured on the NBBO day (19.6M rows, 4
+threads, Route A, stock DuckLake on DuckDB v2.0.1; frames decompressed in parentheses):
+
+| Query | zstd parquet | default files (540MB + 55MB), previous release | same, version 2 | same, version 3 | `target_file_size '16MB'` (32 files), version 2 | 32 files, version 3 |
+|---|---|---|---|---|---|---|
+| `count(*)` | 0.03s | 0.02s | 0.03s (0) | 0.03s (0) | 0.03s (0) | 0.02s (0) |
+| `WHERE Symbol = 'AAPL'` | 0.04s | 3.2s | 3.1s (2) | 0.46s (4) | 0.16s (2) | **0.05s** (4) |
+| `WHERE Time > '195500'` (every file qualifies) | 0.14s | 3.3s | 3.3s (2) | 0.68s (2) | 1.3s (32) | **0.30s** (32) |
+| `sum(Bid_Price)` | 0.05s | | 3.1s (2) | 0.27s (2) | 1.3s (32) | **0.12s** (32) |
+| all 30 columns hashed | 0.6s | 4.6s | 5.4s | 5.9s | 2.7s | 2.7s |
+| size | 572MB | 307MB | 308MB | 298MB | 299MB | 300MB |
+
+So keep the default container version, and set `CALL lk.set_option('target_file_size', '16MB')` (or similar) on a DuckLake
+you'll pack. Repacking the 32 files took 17s with `--workers 4` (22s with version 3). Stock DuckLake on DuckDB 2.0 accepts `set_option('parquet_dictionary_size_limit', 0)` but ignores
+it (its files still have dictionary pages), so Route B still needs the patched DuckLake.
 
 Every reader of such a DuckLake needs this extension loaded, and DuckLake itself only supports Parquet officially
 (duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer.

@@ -1,0 +1,663 @@
+#include "openzl_columns.hpp"
+
+#include "openzl_bridge.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <memory>
+
+namespace openzl_bridge {
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------------------------
+// A minimal Thrift compact-protocol codec: parses any struct into a generic tree and writes it back, so the parquet
+// footer can be edited field by field without generated code. Only what parquet footers use is supported (no maps
+// of maps etc. -- maps are parsed and written generically all the same).
+// ---------------------------------------------------------------------------------------------------------------
+
+enum CType : uint8_t {
+	CT_STOP = 0,
+	CT_TRUE = 1,
+	CT_FALSE = 2,
+	CT_BYTE = 3,
+	CT_I16 = 4,
+	CT_I32 = 5,
+	CT_I64 = 6,
+	CT_DOUBLE = 7,
+	CT_BINARY = 8,
+	CT_LIST = 9,
+	CT_SET = 10,
+	CT_MAP = 11,
+	CT_STRUCT = 12
+};
+
+struct TValue;
+using TField = std::pair<int16_t, TValue>;
+
+struct TValue {
+	uint8_t type = CT_STOP; // for booleans: CT_TRUE / CT_FALSE
+	int64_t i = 0;
+	std::string bin; // BINARY; also the raw 8 bytes of a DOUBLE
+	uint8_t elem_type = 0, key_type = 0;
+	std::vector<TValue> elems;  // LIST/SET elements; MAP keys and values interleaved
+	std::vector<TField> fields; // STRUCT
+
+	TValue *Field(int16_t id) {
+		for (auto &f : fields) {
+			if (f.first == id) {
+				return &f.second;
+			}
+		}
+		return nullptr;
+	}
+	void Remove(int16_t id) {
+		fields.erase(std::remove_if(fields.begin(), fields.end(), [id](const TField &f) { return f.first == id; }),
+		             fields.end());
+	}
+	void SetInt(int16_t id, uint8_t type_p, int64_t v) {
+		if (auto f = Field(id)) {
+			f->type = type_p;
+			f->i = v;
+			return;
+		}
+		TValue n;
+		n.type = type_p;
+		n.i = v;
+		fields.emplace_back(id, std::move(n));
+		std::sort(fields.begin(), fields.end(), [](const TField &a, const TField &b) { return a.first < b.first; });
+	}
+};
+
+struct Malformed {};
+
+class TReader {
+public:
+	TReader(const uint8_t *p, size_t n) : p_(p), end_(p + n) {
+	}
+	TValue ReadStruct(int depth = 0) {
+		if (depth > 32) {
+			throw Malformed();
+		}
+		TValue v;
+		v.type = CT_STRUCT;
+		int16_t last = 0;
+		while (true) {
+			uint8_t b = Byte();
+			uint8_t t = b & 0x0F;
+			if (t == CT_STOP) {
+				break;
+			}
+			int16_t id;
+			uint8_t delta = b >> 4;
+			if (delta) {
+				id = static_cast<int16_t>(last + delta);
+			} else {
+				id = static_cast<int16_t>(Zig(Varint()));
+			}
+			last = id;
+			v.fields.emplace_back(id, ReadValue(t, depth + 1));
+		}
+		return v;
+	}
+
+private:
+	uint8_t Byte() {
+		if (p_ >= end_) {
+			throw Malformed();
+		}
+		return *p_++;
+	}
+	uint64_t Varint() {
+		uint64_t r = 0;
+		for (int shift = 0; shift < 64; shift += 7) {
+			uint8_t b = Byte();
+			r |= uint64_t(b & 0x7F) << shift;
+			if (!(b & 0x80)) {
+				return r;
+			}
+		}
+		throw Malformed();
+	}
+	static int64_t Zig(uint64_t n) {
+		return static_cast<int64_t>(n >> 1) ^ -static_cast<int64_t>(n & 1);
+	}
+	TValue ReadValue(uint8_t t, int depth) {
+		TValue v;
+		v.type = t;
+		switch (t) {
+		case CT_TRUE:
+		case CT_FALSE:
+			break;
+		case CT_BYTE:
+			v.i = static_cast<int8_t>(Byte());
+			break;
+		case CT_I16:
+		case CT_I32:
+		case CT_I64:
+			v.i = Zig(Varint());
+			break;
+		case CT_DOUBLE:
+			if (end_ - p_ < 8) {
+				throw Malformed();
+			}
+			v.bin.assign(reinterpret_cast<const char *>(p_), 8);
+			p_ += 8;
+			break;
+		case CT_BINARY: {
+			uint64_t n = Varint();
+			if (n > static_cast<uint64_t>(end_ - p_)) {
+				throw Malformed();
+			}
+			v.bin.assign(reinterpret_cast<const char *>(p_), n);
+			p_ += n;
+			break;
+		}
+		case CT_LIST:
+		case CT_SET: {
+			uint8_t h = Byte();
+			uint64_t n = h >> 4;
+			if (n == 15) {
+				n = Varint();
+			}
+			v.elem_type = h & 0x0F;
+			if (n > static_cast<uint64_t>(end_ - p_)) {
+				throw Malformed(); // every element takes at least one byte
+			}
+			for (uint64_t k = 0; k < n; k++) {
+				v.elems.push_back(ReadElem(v.elem_type, depth));
+			}
+			break;
+		}
+		case CT_MAP: {
+			uint64_t n = Varint();
+			if (n) {
+				uint8_t kv = Byte();
+				v.key_type = kv >> 4;
+				v.elem_type = kv & 0x0F;
+				if (n > static_cast<uint64_t>(end_ - p_)) {
+					throw Malformed();
+				}
+				for (uint64_t k = 0; k < n; k++) {
+					v.elems.push_back(ReadElem(v.key_type, depth));
+					v.elems.push_back(ReadElem(v.elem_type, depth));
+				}
+			}
+			break;
+		}
+		case CT_STRUCT:
+			return ReadStruct(depth);
+		default:
+			throw Malformed();
+		}
+		return v;
+	}
+	TValue ReadElem(uint8_t t, int depth) {
+		if (t == CT_TRUE || t == CT_FALSE) { // a boolean element is one byte: 1 = true, 2 (or 0) = false
+			TValue v;
+			v.type = Byte() == CT_TRUE ? CT_TRUE : CT_FALSE;
+			return v;
+		}
+		return ReadValue(t, depth);
+	}
+
+	const uint8_t *p_;
+	const uint8_t *end_;
+};
+
+class TWriter {
+public:
+	std::string out;
+	void WriteStruct(const TValue &v) {
+		int16_t last = 0;
+		for (auto &f : v.fields) {
+			uint8_t t = f.second.type;
+			int delta = f.first - last;
+			if (delta > 0 && delta <= 15) {
+				out.push_back(static_cast<char>((delta << 4) | t));
+			} else {
+				out.push_back(static_cast<char>(t));
+				Varint(Zag(f.first));
+			}
+			last = f.first;
+			WriteValue(f.second);
+		}
+		out.push_back(static_cast<char>(CT_STOP));
+	}
+
+private:
+	void Varint(uint64_t n) {
+		while (n >= 0x80) {
+			out.push_back(static_cast<char>((n & 0x7F) | 0x80));
+			n >>= 7;
+		}
+		out.push_back(static_cast<char>(n));
+	}
+	static uint64_t Zag(int64_t n) {
+		return (static_cast<uint64_t>(n) << 1) ^ static_cast<uint64_t>(n >> 63);
+	}
+	void WriteValue(const TValue &v) {
+		switch (v.type) {
+		case CT_TRUE:
+		case CT_FALSE:
+			break; // encoded in the field header
+		case CT_BYTE:
+			out.push_back(static_cast<char>(v.i));
+			break;
+		case CT_I16:
+		case CT_I32:
+		case CT_I64:
+			Varint(Zag(v.i));
+			break;
+		case CT_DOUBLE:
+			out += v.bin;
+			break;
+		case CT_BINARY:
+			Varint(v.bin.size());
+			out += v.bin;
+			break;
+		case CT_LIST:
+		case CT_SET:
+			if (v.elems.size() < 15) {
+				out.push_back(static_cast<char>((v.elems.size() << 4) | v.elem_type));
+			} else {
+				out.push_back(static_cast<char>(0xF0 | v.elem_type));
+				Varint(v.elems.size());
+			}
+			for (auto &e : v.elems) {
+				WriteElem(e);
+			}
+			break;
+		case CT_MAP:
+			Varint(v.elems.size() / 2);
+			if (!v.elems.empty()) {
+				out.push_back(static_cast<char>((v.key_type << 4) | v.elem_type));
+				for (auto &e : v.elems) {
+					WriteElem(e);
+				}
+			}
+			break;
+		case CT_STRUCT:
+			WriteStruct(v);
+			break;
+		}
+	}
+	void WriteElem(const TValue &e) {
+		if (e.type == CT_TRUE || e.type == CT_FALSE) {
+			out.push_back(static_cast<char>(e.type));
+			return;
+		}
+		WriteValue(e);
+	}
+};
+
+// Parquet thrift field ids used below.
+namespace fmd { // FileMetaData
+constexpr int16_t SCHEMA = 2, NUM_ROWS = 3, ROW_GROUPS = 4, COLUMN_ORDERS = 7, ENCRYPTION_ALGORITHM = 8,
+                  FOOTER_SIGNING_KEY = 9;
+}
+namespace se { // SchemaElement
+constexpr int16_t NUM_CHILDREN = 5;
+}
+namespace rg { // RowGroup
+constexpr int16_t COLUMNS = 1, TOTAL_BYTE_SIZE = 2, SORTING_COLUMNS = 4, FILE_OFFSET = 5, TOTAL_COMPRESSED_SIZE = 6;
+}
+namespace cc { // ColumnChunk
+constexpr int16_t FILE_PATH = 1, FILE_OFFSET = 2, META_DATA = 3, OFFSET_INDEX_OFFSET = 4, OFFSET_INDEX_LENGTH = 5,
+                  COLUMN_INDEX_OFFSET = 6, COLUMN_INDEX_LENGTH = 7, CRYPTO = 8, ENCRYPTED_METADATA = 9;
+}
+namespace cmd { // ColumnMetaData
+constexpr int16_t TOTAL_UNCOMPRESSED_SIZE = 6, TOTAL_COMPRESSED_SIZE = 7, DATA_PAGE_OFFSET = 9, INDEX_PAGE_OFFSET = 10,
+                  DICTIONARY_PAGE_OFFSET = 11, BLOOM_FILTER_OFFSET = 14, BLOOM_FILTER_LENGTH = 15;
+}
+
+const char kBundleMagic[8] = {'O', 'Z', 'L', 'C', 'O', 'L', 'S', '1'};
+constexpr uint64_t kBundleFixed = 8 + 4 * 8;
+
+void PutU64(std::string &s, uint64_t v) {
+	for (int k = 0; k < 8; k++) {
+		s.push_back(static_cast<char>((v >> (8 * k)) & 0xFF));
+	}
+}
+uint64_t GetU64(const std::string &s, size_t at) {
+	uint64_t v = 0;
+	for (int k = 7; k >= 0; k--) {
+		v = (v << 8) | static_cast<uint8_t>(s[at + k]);
+	}
+	return v;
+}
+
+} // namespace
+
+bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
+	const size_t n = parquet.size();
+	if (n < 12 || parquet.compare(0, 4, "PAR1") != 0 || parquet.compare(n - 4, 4, "PAR1") != 0) {
+		return false;
+	}
+	uint32_t footer_len = 0;
+	memcpy(&footer_len, parquet.data() + n - 8, 4); // little-endian hosts only, like the rest of the bridge
+	if (footer_len == 0 || footer_len > n - 12) {
+		return false;
+	}
+	const size_t footer_start = n - 8 - footer_len;
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(parquet.data()) + footer_start, footer_len);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	if (meta.Field(fmd::ENCRYPTION_ALGORITHM) || meta.Field(fmd::FOOTER_SIGNING_KEY)) {
+		return false;
+	}
+	auto schema = meta.Field(fmd::SCHEMA);
+	auto row_groups = meta.Field(fmd::ROW_GROUPS);
+	if (!schema || schema->type != CT_LIST || schema->elems.size() < 2 || !row_groups || row_groups->type != CT_LIST ||
+	    row_groups->elems.empty()) {
+		return false;
+	}
+	// Flat schemas only: the root's children are all leaves.
+	auto root_children = schema->elems[0].Field(se::NUM_CHILDREN);
+	const size_t n_cols = schema->elems.size() - 1;
+	if (!root_children || static_cast<size_t>(root_children->i) != n_cols) {
+		return false;
+	}
+	for (size_t c = 1; c <= n_cols; c++) {
+		auto nc = schema->elems[c].Field(se::NUM_CHILDREN);
+		if (nc && nc->i != 0) {
+			return false;
+		}
+	}
+	auto orders = meta.Field(fmd::COLUMN_ORDERS);
+	if (orders && orders->elems.size() != n_cols) {
+		return false;
+	}
+
+	struct Range {
+		uint64_t start, length;
+		size_t col;
+	};
+	std::vector<Range> ranges;
+	std::vector<std::vector<TValue>> col_chunks(n_cols); // per column: its ColumnChunk in each row group
+	for (auto &group : row_groups->elems) {
+		auto cols = group.Field(rg::COLUMNS);
+		if (!cols || cols->elems.size() != n_cols) {
+			return false;
+		}
+		for (size_t c = 0; c < n_cols; c++) {
+			auto &chunk = cols->elems[c];
+			if (chunk.Field(cc::FILE_PATH) || chunk.Field(cc::CRYPTO) || chunk.Field(cc::ENCRYPTED_METADATA)) {
+				return false;
+			}
+			auto md = chunk.Field(cc::META_DATA);
+			if (!md) {
+				return false;
+			}
+			auto dpo = md->Field(cmd::DATA_PAGE_OFFSET);
+			auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+			auto tcs = md->Field(cmd::TOTAL_COMPRESSED_SIZE);
+			if (!dpo || !tcs || tcs->i < 0) {
+				return false;
+			}
+			int64_t start = (dio && dio->i > 0 && dio->i < dpo->i) ? dio->i : dpo->i;
+			if (start < 4 || static_cast<uint64_t>(start) + static_cast<uint64_t>(tcs->i) > footer_start) {
+				return false;
+			}
+			ranges.push_back({static_cast<uint64_t>(start), static_cast<uint64_t>(tcs->i), c});
+			col_chunks[c].push_back(chunk);
+		}
+	}
+	// Column chunks must not overlap.
+	std::vector<Range> sorted = ranges;
+	std::sort(sorted.begin(), sorted.end(), [](const Range &a, const Range &b) { return a.start < b.start; });
+	for (size_t k = 1; k < sorted.size(); k++) {
+		if (sorted[k - 1].start + sorted[k - 1].length > sorted[k].start) {
+			return false;
+		}
+	}
+
+	ColumnSplit split;
+	split.total_size = n;
+	split.minis.resize(n_cols);
+	for (size_t c = 0; c < n_cols; c++) {
+		std::string mini = "PAR1";
+		TValue groups;
+		groups.type = CT_LIST;
+		groups.elem_type = CT_STRUCT;
+		size_t r = 0;
+		for (auto &range : ranges) {
+			if (range.col != c) {
+				continue;
+			}
+			const uint64_t new_start = mini.size();
+			const int64_t shift = static_cast<int64_t>(new_start) - static_cast<int64_t>(range.start);
+			split.segments.push_back({range.start, range.length, c, new_start});
+			mini.append(parquet, range.start, range.length);
+
+			TValue chunk = col_chunks[c][r];
+			auto md = chunk.Field(cc::META_DATA);
+			for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
+				if (auto f = md->Field(id)) {
+					if (f->i > 0) {
+						f->i += shift;
+					}
+				}
+			}
+			md->Remove(cmd::BLOOM_FILTER_OFFSET);
+			md->Remove(cmd::BLOOM_FILTER_LENGTH);
+			if (auto f = chunk.Field(cc::FILE_OFFSET)) {
+				if (f->i > 0) {
+					f->i += shift;
+				}
+			}
+			for (int16_t id :
+			     {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET, cc::COLUMN_INDEX_LENGTH}) {
+				chunk.Remove(id);
+			}
+			TValue group = row_groups->elems[r];
+			auto cols = group.Field(rg::COLUMNS);
+			cols->elems.clear();
+			cols->elems.push_back(chunk);
+			group.Remove(rg::SORTING_COLUMNS);
+			auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
+			group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, tus ? tus->i : static_cast<int64_t>(range.length));
+			if (group.Field(rg::FILE_OFFSET)) {
+				group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(new_start));
+			}
+			if (group.Field(rg::TOTAL_COMPRESSED_SIZE)) {
+				group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, static_cast<int64_t>(range.length));
+			}
+			groups.elems.push_back(std::move(group));
+			r++;
+		}
+		TValue m = meta;
+		auto ms = m.Field(fmd::SCHEMA);
+		TValue root = ms->elems[0];
+		root.SetInt(se::NUM_CHILDREN, CT_I32, 1);
+		TValue leaf = ms->elems[c + 1];
+		ms->elems.clear();
+		ms->elems.push_back(std::move(root));
+		ms->elems.push_back(std::move(leaf));
+		*m.Field(fmd::ROW_GROUPS) = std::move(groups);
+		if (auto mo = m.Field(fmd::COLUMN_ORDERS)) {
+			TValue order = mo->elems[c];
+			mo->elems.clear();
+			mo->elems.push_back(std::move(order));
+		}
+		TWriter writer;
+		writer.WriteStruct(m);
+		mini += writer.out;
+		uint32_t len = static_cast<uint32_t>(writer.out.size());
+		mini.append(reinterpret_cast<const char *>(&len), 4);
+		mini += "PAR1";
+		split.minis[c] = std::move(mini);
+	}
+	// Everything not inside a column chunk is a raw piece.
+	uint64_t pos = 0;
+	for (auto &range : sorted) {
+		if (range.start > pos) {
+			split.raw.push_back({pos, parquet.substr(pos, range.start - pos)});
+		}
+		pos = range.start + range.length;
+	}
+	if (pos < n) {
+		split.raw.push_back({pos, parquet.substr(pos)});
+	}
+	std::sort(split.segments.begin(), split.segments.end(),
+	          [](const ColumnSegment &a, const ColumnSegment &b) { return a.logical_start < b.logical_start; });
+	out = std::move(split);
+	return true;
+}
+
+std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::string> &frames) {
+	if (frames.size() != split.minis.size()) {
+		throw Error("openzl_bridge: column bundle: frame count does not match the split");
+	}
+	uint64_t raw_bytes = 0;
+	for (auto &piece : split.raw) {
+		raw_bytes += piece.bytes.size();
+	}
+	const uint64_t tables = frames.size() * 24 + split.segments.size() * 32 + split.raw.size() * 24;
+	const uint64_t header_len = kBundleFixed + tables + raw_bytes;
+	std::string out(kBundleMagic, 8);
+	PutU64(out, header_len);
+	PutU64(out, frames.size());
+	PutU64(out, split.segments.size());
+	PutU64(out, split.raw.size());
+	uint64_t frame_off = header_len;
+	for (size_t c = 0; c < frames.size(); c++) {
+		PutU64(out, frame_off);
+		PutU64(out, frames[c].size());
+		PutU64(out, split.minis[c].size());
+		frame_off += frames[c].size();
+	}
+	for (auto &seg : split.segments) {
+		PutU64(out, seg.logical_start);
+		PutU64(out, seg.length);
+		PutU64(out, seg.column);
+		PutU64(out, seg.mini_offset);
+	}
+	uint64_t data_off = kBundleFixed + tables;
+	for (auto &piece : split.raw) {
+		PutU64(out, piece.logical_start);
+		PutU64(out, piece.bytes.size());
+		PutU64(out, data_off);
+		data_off += piece.bytes.size();
+	}
+	for (auto &piece : split.raw) {
+		out += piece.bytes;
+	}
+	for (auto &frame : frames) {
+		out += frame;
+	}
+	return out;
+}
+
+bool IsColumnBundle(const std::string &prefix) {
+	return prefix.size() >= 8 && memcmp(prefix.data(), kBundleMagic, 8) == 0;
+}
+
+BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,
+                            const std::string &label) {
+	auto bad = [&](const std::string &why) {
+		return Error("openzl_bridge: corrupt column bundle in " + label + ": " + why);
+	};
+	if (bundle_length < kBundleFixed) {
+		throw bad("too short");
+	}
+	std::string fixed = read(0, kBundleFixed);
+	if (fixed.size() != kBundleFixed || !IsColumnBundle(fixed)) {
+		throw bad("bad magic");
+	}
+	BundleIndex index;
+	index.header_length = GetU64(fixed, 8);
+	const uint64_t n_cols = GetU64(fixed, 16), n_segs = GetU64(fixed, 24), n_raw = GetU64(fixed, 32);
+	if (index.header_length > bundle_length || index.header_length < kBundleFixed || n_cols > (1u << 20) ||
+	    n_segs > (1u << 26) || n_raw > (1u << 26)) {
+		throw bad("bad header");
+	}
+	const uint64_t tables = n_cols * 24 + n_segs * 32 + n_raw * 24;
+	if (kBundleFixed + tables > index.header_length) {
+		throw bad("tables overrun the header");
+	}
+	std::string head = read(kBundleFixed, index.header_length - kBundleFixed);
+	if (head.size() != index.header_length - kBundleFixed) {
+		throw bad("short read");
+	}
+	size_t at = 0;
+	for (uint64_t k = 0; k < n_cols; k++, at += 24) {
+		BundleColumn col {GetU64(head, at), GetU64(head, at + 8), GetU64(head, at + 16)};
+		if (col.frame_offset < index.header_length || col.frame_offset > bundle_length ||
+		    col.frame_length > bundle_length - col.frame_offset) {
+			throw bad("column frame out of range");
+		}
+		index.columns.push_back(col);
+	}
+	for (uint64_t k = 0; k < n_segs; k++, at += 32) {
+		ColumnSegment seg {GetU64(head, at), GetU64(head, at + 8), GetU64(head, at + 16), GetU64(head, at + 24)};
+		if (seg.column >= n_cols || seg.mini_offset > index.columns[seg.column].mini_size ||
+		    seg.length > index.columns[seg.column].mini_size - seg.mini_offset) {
+			throw bad("segment out of range");
+		}
+		index.segments.push_back(seg);
+	}
+	for (uint64_t k = 0; k < n_raw; k++, at += 24) {
+		uint64_t start = GetU64(head, at), length = GetU64(head, at + 8), data_off = GetU64(head, at + 16);
+		if (data_off < kBundleFixed + tables || data_off > index.header_length ||
+		    length > index.header_length - data_off) {
+			throw bad("raw piece out of range");
+		}
+		index.raw.push_back({start, head.substr(data_off - kBundleFixed, length)});
+	}
+	// The segments and raw pieces must tile [0, total) exactly.
+	struct Span {
+		uint64_t start, length;
+	};
+	std::vector<Span> spans;
+	for (auto &s : index.segments) {
+		spans.push_back({s.logical_start, s.length});
+	}
+	for (auto &r : index.raw) {
+		spans.push_back({r.logical_start, r.bytes.size()});
+	}
+	std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) { return a.start < b.start; });
+	uint64_t pos = 0;
+	for (auto &s : spans) {
+		if (s.start != pos) {
+			throw bad("byte ranges do not tile the file");
+		}
+		pos += s.length;
+	}
+	index.total_size = pos;
+	std::sort(index.segments.begin(), index.segments.end(),
+	          [](const ColumnSegment &a, const ColumnSegment &b) { return a.logical_start < b.logical_start; });
+	std::sort(index.raw.begin(), index.raw.end(),
+	          [](const RawPiece &a, const RawPiece &b) { return a.logical_start < b.logical_start; });
+	return index;
+}
+
+std::string ReassembleBundle(const std::string &bundle, const std::string &label) {
+	auto index = ReadBundleIndex(
+	    bundle.size(), [&](uint64_t off, uint64_t len) { return bundle.substr(off, len); }, label);
+	std::string out(index.total_size, '\0');
+	for (auto &piece : index.raw) {
+		memcpy(&out[piece.logical_start], piece.bytes.data(), piece.bytes.size());
+	}
+	for (size_t c = 0; c < index.columns.size(); c++) {
+		auto &col = index.columns[c];
+		std::string mini = DecompressFrame(bundle.substr(col.frame_offset, col.frame_length), label);
+		if (mini.size() != col.mini_size) {
+			throw Error("openzl_bridge: corrupt column bundle in " + label + ": column " + std::to_string(c) +
+			            " decompressed to the wrong size");
+		}
+		for (auto &seg : index.segments) {
+			if (seg.column == c) {
+				memcpy(&out[seg.logical_start], mini.data() + seg.mini_offset, seg.length);
+			}
+		}
+	}
+	return out;
+}
+
+} // namespace openzl_bridge

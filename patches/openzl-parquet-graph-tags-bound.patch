@@ -1,0 +1,27 @@
+diff --git a/custom_parsers/parquet/parquet_graph.c b/custom_parsers/parquet/parquet_graph.c
+index 0b05fea..539cb00 100644
+--- a/custom_parsers/parquet/parquet_graph.c
++++ b/custom_parsers/parquet/parquet_graph.c
+@@ -80,13 +80,15 @@ static ZL_Report parquetGraphFn(ZL_Graph* graph, ZL_Edge* ins[], size_t nbIns)
+ 
+     // Allocate space for token metadata. Note: the tag here is different from
+     // the "dispatch tag" above. This tag identifies the schema element that a
+-    // given data page belongs to.
+-    uint32_t* const tags =
+-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(uint32_t));
+-    ZL_Type* const types =
+-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(ZL_Type));
+-    size_t* const widths =
+-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(size_t));
++    // given data page belongs to. Entry 0 is the header stream and data pages
++    // are numbered from 1, so these hold up to nbTokens + 1 entries (a segment
++    // the parquet segmenter cut can consist of data pages only).
++    uint32_t* const tags = ZL_Graph_getScratchSpace(
++            graph, (nbTokens + 1) * sizeof(uint32_t));
++    ZL_Type* const types = ZL_Graph_getScratchSpace(
++            graph, (nbTokens + 1) * sizeof(ZL_Type));
++    size_t* const widths = ZL_Graph_getScratchSpace(
++            graph, (nbTokens + 1) * sizeof(size_t));
+ 
+     // Header stream metadata
+     tags[0]   = 0;

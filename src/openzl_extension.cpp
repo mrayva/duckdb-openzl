@@ -2,7 +2,14 @@
 
 #include "openzl_extension.hpp"
 #include "openzl_bridge.hpp"
+#include "openzl_columns.hpp"
 #include <future>
+#if defined(__MINGW32__) || defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
+#include <functional>
+#include <mutex>
+#include <condition_variable>
 #include <deque>
 #include <thread>
 #include "openzl_file_system.hpp"
@@ -954,8 +961,8 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 		if (cv_it != input.info.options.end() && !cv_it->second.empty()) {
 			result->container_version = static_cast<int>(cv_it->second[0].GetValue<int64_t>());
 		}
-		if (result->container_version != 1 && result->container_version != 2) {
-			throw BinderException("CONTAINER_VERSION must be 1 or 2");
+		if (result->container_version < 1 || result->container_version > 3) {
+			throw BinderException("CONTAINER_VERSION must be 1, 2 or 3");
 		}
 	}
 	auto fb_it = input.info.options.find("fallback_to_generic");
@@ -1017,8 +1024,95 @@ static std::string CompressChunkWithFallback(const OpenzlCopyBindData &bind_data
 	                                                   bind_data.max_compress_bytes, bind_data.graph);
 }
 
-// Finishes the current chunk's parquet file, OpenZL-compresses it and appends
-// the frame to the archive; removes the staging file/buffer either way.
+// Container version 3: one frame per parquet column (a column bundle), so readers decompress only the columns they
+// read. Falls back to one frame for chunks it can't split (nested schemas, ...) and with a trained compressor,
+// which is trained on the whole schema and wouldn't fit single-column files.
+static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std::string &canonical_bytes) {
+	if (bind_data.container_version == 3 && bind_data.trained_compressor_path.empty()) {
+		openzl_bridge::ColumnSplit split;
+		if (openzl_bridge::SplitParquetColumns(canonical_bytes, split)) {
+			std::vector<std::string> frames;
+			frames.reserve(split.minis.size());
+			for (auto &mini : split.minis) {
+				frames.push_back(CompressChunkWithFallback(bind_data, mini));
+			}
+			return openzl_bridge::BuildColumnBundle(split, frames);
+		}
+	}
+	return CompressChunkWithFallback(bind_data, canonical_bytes);
+}
+
+// Long-lived threads for background chunk compression: they start on first use and stay for the life of the process
+// (the pool is never destroyed, so no worker exits). Each gets an explicit 16MB stack, since OpenZL's graph
+// compression nests deeply (100+ frames at level 1).
+class OpenzlCompressPool {
+public:
+	static OpenzlCompressPool &Get() {
+		static auto *pool = new OpenzlCompressPool(); // NOLINT: intentionally leaked, see above
+		return *pool;
+	}
+
+	std::future<std::string> Submit(std::function<std::string()> work, idx_t want_threads) {
+		auto task = std::make_shared<std::packaged_task<std::string()>>(std::move(work));
+		auto result = task->get_future();
+		{
+			std::lock_guard<std::mutex> guard(lock_);
+			while (workers_ < want_threads && workers_ < kMaxWorkers) {
+				StartWorker();
+				workers_++;
+			}
+			queue_.emplace_back([task]() { (*task)(); });
+		}
+		ready_.notify_one();
+		return result;
+	}
+
+private:
+	static constexpr idx_t kMaxWorkers = 16;
+	static constexpr size_t kStackBytes = 16 * 1024 * 1024;
+
+	void StartWorker() {
+#if defined(__MINGW32__) || defined(__unix__) || defined(__APPLE__)
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, kStackBytes);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		pthread_t thread;
+		auto rc = pthread_create(
+		    &thread, &attr,
+		    [](void *self) -> void * {
+			    static_cast<OpenzlCompressPool *>(self)->Run();
+			    return nullptr;
+		    },
+		    this);
+		pthread_attr_destroy(&attr);
+		if (rc != 0) {
+			throw IOException("openzl: could not start a compression thread (pthread_create returned %d)", rc);
+		}
+#else
+		std::thread([this]() { Run(); }).detach();
+#endif
+	}
+
+	void Run() {
+		while (true) {
+			std::function<void()> next;
+			{
+				std::unique_lock<std::mutex> guard(lock_);
+				ready_.wait(guard, [this]() { return !queue_.empty(); });
+				next = std::move(queue_.front());
+				queue_.pop_front();
+			}
+			next();
+		}
+	}
+
+	std::mutex lock_;
+	std::condition_variable ready_;
+	std::deque<std::function<void()>> queue_;
+	idx_t workers_ = 0;
+};
+
 // Appends finished background compressions to the archive, in chunk order, until at most `keep` are pending.
 static void OpenzlDrainChunks(OpenzlCopyGlobalState &gstate, size_t keep) {
 	while (gstate.pending.size() > keep) {
@@ -1077,16 +1171,29 @@ static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data
 	chunk.raw_size = canonical_bytes.size();
 	chunk.footer = openzl_bridge::ParquetFooter(canonical_bytes);
 	const OpenzlCopyBindData *bd = &bind_data;
-	chunk.frame = std::async(
-	    std::launch::async,
-	    [bd](std::string bytes) {
+	if (bind_data.compress_threads <= 1) {
+		// Serial: compress here, on the COPY's own thread.
+		std::promise<std::string> done;
+		try {
+			done.set_value(CompressChunk(bind_data, canonical_bytes));
+		} catch (const openzl_bridge::Error &e) {
+			throw IOException(e.what());
+		}
+		chunk.frame = done.get_future();
+		gstate.pending.push_back(std::move(chunk));
+		gstate.chunk_index++;
+		return;
+	}
+	auto bytes = std::make_shared<std::string>(std::move(canonical_bytes));
+	chunk.frame = OpenzlCompressPool::Get().Submit(
+	    [bd, bytes]() {
 		    try {
-			    return CompressChunkWithFallback(*bd, bytes);
+			    return CompressChunk(*bd, *bytes);
 		    } catch (const openzl_bridge::Error &e) {
 			    throw IOException(e.what());
 		    }
 	    },
-	    std::move(canonical_bytes));
+	    bd->compress_threads);
 	gstate.pending.push_back(std::move(chunk));
 	gstate.chunk_index++;
 }
@@ -1365,18 +1472,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("openzl_fallback_chunks", {}, LogicalType::BIGINT, OpenzlFallbackChunksFun));
 	loader.RegisterFunction(
 	    ScalarFunction("openzl_decompressed_chunks", {}, LogicalType::BIGINT, OpenzlDecompressedChunksFun));
-	config.AddExtensionOption("openzl_container_version",
-	                          "Archive layout written by COPY ... (FORMAT OPENZL) and openzl:// writes: 2 (default) "
-	                          "stores each chunk's parquet footer uncompressed, so reading metadata or skipping a "
-	                          "chunk by its statistics needs no decompression; 1 = the earlier layout, for older "
-	                          "readers of this extension.",
-	                          LogicalType::BIGINT, Value::BIGINT(openzl_bridge::kDefaultContainerVersion),
-	                          [](ClientContext &context, SetScope scope, Value &parameter) {
-		                          auto v = parameter.GetValue<int64_t>();
-		                          if (v != 1 && v != 2) {
-			                          throw InvalidInputException("openzl_container_version must be 1 or 2");
-		                          }
-	                          });
+	config.AddExtensionOption(
+	    "openzl_container_version",
+	    "Archive layout written by COPY ... (FORMAT OPENZL) and openzl:// writes: 3 (default) "
+	    "compresses each parquet column separately, so a query decompresses only the columns it "
+	    "reads; 2 = one frame per chunk (about 1% smaller); both store each chunk's parquet footer "
+	    "uncompressed, so reading metadata or skipping a chunk by its statistics needs no "
+	    "decompression. 1 = the earliest layout, for older readers of this extension.",
+	    LogicalType::BIGINT, Value::BIGINT(openzl_bridge::kDefaultContainerVersion),
+	    [](ClientContext &context, SetScope scope, Value &parameter) {
+		    auto v = parameter.GetValue<int64_t>();
+		    if (v < 1 || v > 3) {
+			    throw InvalidInputException("openzl_container_version must be 1, 2 or 3");
+		    }
+	    });
 	config.AddExtensionOption("openzl_compress_threads",
 	                          "COPY ... (FORMAT OPENZL): how many chunks are OpenZL-compressed at once, on background "
 	                          "threads, while the next chunk is staged. 0 (default) = automatic (up to 4). Each one "

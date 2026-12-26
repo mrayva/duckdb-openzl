@@ -126,10 +126,12 @@ void Decompress(const std::string &input_path, const std::string &output_path);
 //   "OZLCHNK2" | frame 0 | ... | frame n-1 | footer 0 | ... | footer n-1
 //   | (frame offset, frame length, decompressed size, footer offset, footer length) u64 x5 per chunk
 //   | chunk_count u64 | "OZLCHNK2"
-// A chunk's "footer" is the parquet file's tail: FileMetaData + its u32 length + "PAR1". Version 2 is
-// always a container, even for a single chunk.
+// Version 3 ("OZLCHNK3") has the version-2 layout, but each chunk may be a column bundle -- one frame per parquet
+// column, so a reader decompresses only the columns it reads (see openzl_columns.hpp) -- instead of one frame.
+// A chunk's "footer" is the parquet file's tail: FileMetaData + its u32 length + "PAR1". Versions 2 and 3
+// are always a container, even for a single chunk.
 
-constexpr int kDefaultContainerVersion = 2;
+constexpr int kDefaultContainerVersion = 3;
 
 struct ChunkRange {
 	uint64_t offset;

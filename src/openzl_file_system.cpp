@@ -1,4 +1,5 @@
 #include "openzl_file_system.hpp"
+#include "openzl_columns.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -45,7 +46,8 @@ struct ChunkLru {
 	std::mutex lock;
 	uint64_t budget = 0;
 	uint64_t bytes = 0;
-	std::list<std::shared_ptr<OpenzlChunkData>> order; // front = most recent
+	// front = most recent; each with the bytes it was last accounted at
+	std::list<std::pair<std::shared_ptr<OpenzlChunkData>, uint64_t>> order;
 };
 ChunkLru &Lru() {
 	static ChunkLru lru;
@@ -53,25 +55,31 @@ ChunkLru &Lru() {
 }
 void LruTrim(ChunkLru &lru) {
 	while (lru.bytes > lru.budget && !lru.order.empty()) {
-		auto &victim = lru.order.back();
-		lru.bytes -= victim->data ? victim->data->size() : 0;
+		lru.bytes -= lru.order.back().second;
 		lru.order.pop_back();
 	}
 }
 void LruTouch(const std::shared_ptr<OpenzlChunkData> &chunk) {
 	auto &lru = Lru();
 	std::lock_guard<std::mutex> guard(lru.lock);
-	if (lru.budget == 0 || !chunk->data) {
+	if (lru.budget == 0) {
+		return;
+	}
+	const uint64_t bytes = chunk->CachedBytes();
+	if (bytes == 0) {
 		return;
 	}
 	for (auto it = lru.order.begin(); it != lru.order.end(); ++it) {
-		if (it->get() == chunk.get()) {
+		if (it->first.get() == chunk.get()) {
+			lru.bytes = lru.bytes - it->second + bytes;
+			it->second = bytes;
 			lru.order.splice(lru.order.begin(), lru.order, it);
+			LruTrim(lru);
 			return;
 		}
 	}
-	lru.order.push_front(chunk);
-	lru.bytes += chunk->data->size();
+	lru.order.emplace_front(chunk, bytes);
+	lru.bytes += bytes;
 	LruTrim(lru);
 }
 
@@ -116,7 +124,9 @@ const string &OpenzlChunkData::Data() {
 			throw IOException("OpenzlFileSystem: %s", e.what());
 		}
 		g_decompressed_chunks++;
-		src.reset();
+		if (!bundle) {
+			src.reset(); // a column bundle keeps reading columns from it
+		}
 		if (raw_size && raw_size != data->size()) {
 			throw IOException("OpenzlFileSystem: %s decompressed to %llu bytes, but its index says %llu", label,
 			                  (unsigned long long)data->size(), (unsigned long long)raw_size);
@@ -136,6 +146,131 @@ uint64_t OpenzlChunkData::Size() {
 	return Data().size();
 }
 
+struct OpenzlChunkData::Bundle {
+	openzl_bridge::BundleIndex index;
+	struct Span {
+		uint64_t start, length;
+		bool raw;
+		size_t item; // index into index.raw or index.segments
+	};
+	std::vector<Span> spans; // tiles [0, total), sorted
+	std::vector<std::unique_ptr<std::mutex>> column_locks;
+	std::vector<std::shared_ptr<const string>> columns;
+	std::atomic<uint64_t> cached_bytes {0};
+};
+
+bool OpenzlChunkData::IsBundle() {
+	std::lock_guard<std::mutex> guard(lock);
+	if (probed) {
+		return bundle != nullptr;
+	}
+	probed = true;
+	if (data || !src || frame_length < 8) {
+		return false; // already decompressed whole (or nothing to probe)
+	}
+	string magic(8, '\0');
+	src->Read(&magic[0], 8, frame_offset);
+	if (!openzl_bridge::IsColumnBundle(magic)) {
+		return false;
+	}
+	auto b = std::make_shared<Bundle>();
+	try {
+		b->index = openzl_bridge::ReadBundleIndex(
+		    frame_length,
+		    [&](uint64_t off, uint64_t len) {
+			    string out(len, '\0');
+			    if (len) {
+				    src->Read(&out[0], len, frame_offset + off);
+			    }
+			    return out;
+		    },
+		    label);
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("OpenzlFileSystem: %s", e.what());
+	}
+	if (raw_size && raw_size != b->index.total_size) {
+		throw IOException("OpenzlFileSystem: %s: column bundle is %llu bytes, but its index says %llu", label,
+		                  (unsigned long long)b->index.total_size, (unsigned long long)raw_size);
+	}
+	raw_size = b->index.total_size;
+	for (size_t k = 0; k < b->index.raw.size(); k++) {
+		b->spans.push_back({b->index.raw[k].logical_start, b->index.raw[k].bytes.size(), true, k});
+	}
+	for (size_t k = 0; k < b->index.segments.size(); k++) {
+		b->spans.push_back({b->index.segments[k].logical_start, b->index.segments[k].length, false, k});
+	}
+	std::sort(b->spans.begin(), b->spans.end(),
+	          [](const Bundle::Span &x, const Bundle::Span &y) { return x.start < y.start; });
+	for (size_t c = 0; c < b->index.columns.size(); c++) {
+		b->column_locks.push_back(std::unique_ptr<std::mutex>(new std::mutex()));
+	}
+	b->columns.resize(b->index.columns.size());
+	bundle = std::move(b);
+	return true;
+}
+
+void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
+	auto &b = *bundle;
+	auto it = std::upper_bound(b.spans.begin(), b.spans.end(), location,
+	                           [](uint64_t loc, const Bundle::Span &sp) { return loc < sp.start; });
+	if (it == b.spans.begin()) {
+		throw IOException("OpenzlFileSystem: %s: read outside the column bundle", label);
+	}
+	--it;
+	while (n > 0) {
+		if (it == b.spans.end() || location < it->start || location >= it->start + it->length) {
+			throw IOException("OpenzlFileSystem: %s: read outside the column bundle", label);
+		}
+		const uint64_t within = location - it->start;
+		const uint64_t take = std::min<uint64_t>(n, it->length - within);
+		if (it->raw) {
+			memcpy(out, b.index.raw[it->item].bytes.data() + within, take);
+		} else {
+			auto &seg = b.index.segments[it->item];
+			std::shared_ptr<const string> column;
+			{
+				std::lock_guard<std::mutex> column_guard(*b.column_locks[seg.column]);
+				column = b.columns[seg.column];
+				if (!column) {
+					auto &col = b.index.columns[seg.column];
+					string frame(col.frame_length, '\0');
+					{
+						std::lock_guard<std::mutex> guard(lock); // src is shared
+						if (col.frame_length) {
+							src->Read(&frame[0], col.frame_length, frame_offset + col.frame_offset);
+						}
+					}
+					try {
+						column = std::make_shared<const string>(openzl_bridge::DecompressFrame(frame, label));
+					} catch (const openzl_bridge::Error &e) {
+						throw IOException("OpenzlFileSystem: %s", e.what());
+					}
+					if (column->size() != col.mini_size) {
+						throw IOException("OpenzlFileSystem: %s: a column decompressed to the wrong size", label);
+					}
+					g_decompressed_chunks++;
+					b.columns[seg.column] = column;
+					b.cached_bytes += column->size();
+				}
+			}
+			memcpy(out, column->data() + seg.mini_offset + within, take);
+		}
+		out += take;
+		location += take;
+		n -= take;
+		++it;
+	}
+}
+
+uint64_t OpenzlChunkData::CachedBytes() {
+	std::lock_guard<std::mutex> guard(lock);
+	uint64_t bytes = data ? data->size() : 0;
+	if (bundle) {
+		bytes += bundle->cached_bytes.load();
+	}
+	return bytes;
+}
+
 void OpenzlFileHandle::ReadAt(char *out, uint64_t n, uint64_t location) {
 	if (write_buffer) {
 		if (location + n > write_buffer->size()) {
@@ -151,6 +286,11 @@ void OpenzlFileHandle::ReadAt(char *out, uint64_t n, uint64_t location) {
 	const uint64_t footer_start = size - chunk->footer.size();
 	if (!chunk->footer.empty() && location >= footer_start) {
 		memcpy(out, chunk->footer.data() + (location - footer_start), n); // metadata: no decompression
+		return;
+	}
+	if (chunk->IsBundle()) {
+		chunk->ReadBundle(out, n, location);
+		LruTouch(chunk);
 		return;
 	}
 	auto &bytes = chunk->Data();
@@ -327,11 +467,33 @@ void OpenzlFileHandle::Close() {
 		}
 	};
 	string compressed;
+	bool bundled = false;
+	if (write_settings.container_version == 3) {
+		// Container version 3: one frame per parquet column (see openzl_columns.hpp); anything that can't be split
+		// (not parquet, nested schema, ...) is stored as one frame below.
+		openzl_bridge::ColumnSplit split;
+		if (openzl_bridge::SplitParquetColumns(*write_buffer, split)) {
+			try {
+				std::vector<string> frames;
+				for (auto &mini : split.minis) {
+					frames.push_back(openzl_bridge::CompressParquetBytesToString(
+					    mini, string(), write_settings.compression_level, write_settings.max_compress_bytes,
+					    write_settings.graph));
+				}
+				compressed = openzl_bridge::BuildColumnBundle(split, frames);
+				bundled = true;
+			} catch (const openzl_bridge::Error &) {
+				// fall through to a single frame
+			}
+		}
+	}
 	try {
 		try {
-			compressed =
-			    openzl_bridge::CompressParquetBytesToString(*write_buffer, string(), write_settings.compression_level,
-			                                                write_settings.max_compress_bytes, write_settings.graph);
+			if (!bundled) {
+				compressed = openzl_bridge::CompressParquetBytesToString(
+				    *write_buffer, string(), write_settings.compression_level, write_settings.max_compress_bytes,
+				    write_settings.graph);
+			}
 		} catch (const openzl_bridge::Error &) {
 			// Hosts write some small side files that are not canonical parquet (DuckLake's delete files): store those
 			// with the generic graph rather than failing the write. A LARGE non-canonical file is still an error --
@@ -353,8 +515,8 @@ void OpenzlFileHandle::Close() {
 		    "parquet -- uncompressed, plain-encoded, no dictionary -- unless SET openzl_profile = 'serial')",
 		    GetPath(), e.what());
 	}
-	if (write_settings.container_version == 2) {
-		// A single-chunk version-2 container: the parquet footer stays readable without decompressing (DuckLake
+	if (write_settings.container_version >= 2) {
+		// A single-chunk version-2 (or 3) container: the parquet footer stays readable without decompressing (DuckLake
 		// and read_parquet read footers far more often than data). Non-parquet side files stay plain frames.
 		auto footer = openzl_bridge::ParquetFooter(*write_buffer);
 		if (!footer.empty()) {
@@ -374,7 +536,7 @@ void OpenzlFileHandle::Close() {
 			openzl_bridge::ChunkedArchiveWriter writer(GetPath(), [&container]() {
 				return std::unique_ptr<openzl_bridge::ByteSink>(new StringSink(container));
 			});
-			writer.SetContainerVersion(2);
+			writer.SetContainerVersion(write_settings.container_version);
 			writer.Append(compressed, write_buffer->size(), footer);
 			writer.Finish();
 			compressed = std::move(container);

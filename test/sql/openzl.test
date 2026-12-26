@@ -1008,7 +1008,7 @@ SELECT * FROM read_openzl([]::VARCHAR[]);
 ----
 path list is empty
 
-# ---- container version 2: stored parquet footers, lazy decompression, cache ----
+# ---- containers (version 3 by default): stored parquet footers, lazy decompression, cache ----
 
 statement ok
 COPY (SELECT range AS a, range % 7 AS b FROM range(2000000)) TO '__TEST_DIR__/openzl_v2.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 2000000);
@@ -1076,7 +1076,13 @@ SELECT openzl_decompressed_chunks() - (SELECT n FROM dc2);
 statement ok
 SET openzl_cache_bytes = 0;
 
-# A single-chunk version-2 archive reads as one file, and openzl_decompress still writes plain parquet.
+# The default container version is 3 (per-column frames).
+query I
+SELECT decode(content[1:8]) FROM read_blob('__TEST_DIR__/openzl_v2.zl');
+----
+OZLCHNK3
+
+# A single-chunk container reads as one file, and openzl_decompress still writes plain parquet.
 statement ok
 COPY (SELECT range AS a FROM range(100)) TO '__TEST_DIR__/openzl_v2_one.zl' (FORMAT OPENZL);
 
@@ -1116,11 +1122,112 @@ SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_v1_one.zl');
 100
 
 statement error
-COPY (SELECT 1 AS a) TO '__TEST_DIR__/openzl_bad.zl' (FORMAT OPENZL, CONTAINER_VERSION 3);
+COPY (SELECT 1 AS a) TO '__TEST_DIR__/openzl_bad.zl' (FORMAT OPENZL, CONTAINER_VERSION 4);
 ----
-CONTAINER_VERSION must be 1 or 2
+CONTAINER_VERSION must be 1, 2 or 3
 
-# openzl:// writes are single-chunk version-2 containers too.
+# Version 3 compresses each parquet column separately: a query decompresses only the columns it reads.
+statement ok
+CREATE TABLE v3src AS SELECT range AS a, range % 7 AS b, md5(range::VARCHAR) AS c, (range / 3)::DOUBLE AS d,
+    CASE WHEN range % 5 = 0 THEN NULL ELSE range::VARCHAR END AS e FROM range(300000);
+
+statement ok
+COPY v3src TO '__TEST_DIR__/openzl_v3.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 5000000, CONTAINER_VERSION 3);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/openzl_v3.zl') > 1;
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT * FROM v3src EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_v3.zl'));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_openzl('__TEST_DIR__/openzl_v3.zl') EXCEPT ALL SELECT * FROM v3src);
+----
+0
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n, openzl_chunk_count('__TEST_DIR__/openzl_v3.zl') AS chunks;
+
+query I
+SELECT sum(b) FROM read_openzl('__TEST_DIR__/openzl_v3.zl');
+----
+899997
+
+# One column read: one frame per chunk.
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) = (SELECT chunks FROM dc);
+----
+true
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n, openzl_chunk_count('__TEST_DIR__/openzl_v3.zl') AS chunks;
+
+query I
+SELECT (SELECT count(*) || ' ' || sum(a) FROM read_openzl('__TEST_DIR__/openzl_v3.zl') WHERE c LIKE 'ab%')
+     = (SELECT count(*) || ' ' || sum(a) FROM v3src WHERE c LIKE 'ab%');
+----
+true
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) = 2 * (SELECT chunks FROM dc);
+----
+true
+
+# Nested columns can't be split: those chunks are stored as one frame and still read back.
+statement ok
+COPY (SELECT range AS a, [range, range + 1] AS l, {'x': range, 'y': range::VARCHAR} AS st FROM range(50000))
+TO '__TEST_DIR__/openzl_v3_nested.zl' (FORMAT OPENZL, CONTAINER_VERSION 3);
+
+query III
+SELECT sum(a), sum(l[2]), sum(st.x) FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl');
+----
+1249975000	1250025000	1249975000
+
+# openzl:// writes honour openzl_container_version = 3.
+statement ok
+SET openzl_container_version = 3;
+
+statement ok
+COPY v3src TO 'openzl://__TEST_DIR__/openzl_v3_write.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+RESET openzl_container_version;
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query I
+SELECT sum(a) FROM read_parquet('openzl://__TEST_DIR__/openzl_v3_write.zl');
+----
+44999850000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT * FROM v3src EXCEPT ALL SELECT * FROM read_parquet('openzl://__TEST_DIR__/openzl_v3_write.zl'));
+----
+0
+
+# Whole-file decompression reassembles the original parquet file exactly.
+statement ok
+COPY v3src TO '__TEST_DIR__/openzl_v3_plain.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+SELECT openzl_decompress('__TEST_DIR__/openzl_v3_write.zl', '__TEST_DIR__/openzl_v3_out.parquet');
+
+query I
+SELECT count(*) FROM (SELECT * FROM v3src EXCEPT ALL SELECT * FROM read_parquet('__TEST_DIR__/openzl_v3_out.parquet'));
+----
+0
+
+# openzl:// writes are single-chunk containers too.
 statement ok
 COPY (SELECT range AS a FROM range(1000)) TO 'openzl://__TEST_DIR__/openzl_v2_write.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
 
@@ -1154,19 +1261,44 @@ SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_fsb/*.zl');
 ----
 600000	179999700000
 
-# ---- compatibility: archives written by earlier builds keep reading (test/data fixtures, format version 21) ----
+# ---- compatibility: archives written by earlier releases keep reading ----
+# test/data/openzl_prev_release_*: written by the previous release build (49fdbe8fb1, stock DuckDB v2.0.1;
+# container version 1): a chunked archive, a plain single-frame archive, and an openzl:// write.
+# test/data/openzl_container_v2.zl: written by this release (container version 2, format version 21), to pin
+# that layout for later releases.
+
+query IIIII
+SELECT openzl_chunk_count('test/data/openzl_prev_release_chunked.zl'), count(*), sum(id), sum(d), count(DISTINCT s)
+FROM read_openzl('test/data/openzl_prev_release_chunked.zl');
+----
+4	300000	44999850000	11249962500.00	97
 
 query IIII
-SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_openzl('test/data/openzl_fixture_v1.zl');
+SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_openzl('test/data/openzl_prev_release_plain.zl');
 ----
-60000	1799970000	449992500.00	97
+5000	12497500	3124375.00	97
 
 query IIII
-SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_openzl('test/data/openzl_fixture_v2.zl');
+SELECT count(*), sum(id), sum(d), count(DISTINCT s) FROM read_parquet('openzl://test/data/openzl_prev_release_vfs.parquet');
 ----
-60000	1799970000	449992500.00	97
+5000	12497500	3124375.00	97
 
-query II
-SELECT openzl_chunk_count('test/data/openzl_fixture_v1.zl'), openzl_chunk_count('test/data/openzl_fixture_v2.zl');
+# test/data/openzl_main_release_chunked.zl: written by the DuckDB 1.5.x line (main 6810e4859b, stock DuckDB v1.5.6,
+# OpenZL b75871df).
+query III
+SELECT openzl_chunk_count('test/data/openzl_main_release_chunked.zl'), count(*), sum(id)
+FROM read_openzl('test/data/openzl_main_release_chunked.zl');
 ----
-6	6
+3	300000	44999850000
+
+# A previous-release archive read through a glob and a list alongside a version-2 archive.
+query I
+SELECT count(*) FROM read_openzl(['test/data/openzl_prev_release_plain.zl', 'test/data/openzl_container_v2.zl']);
+----
+65000
+
+query IIIII
+SELECT openzl_chunk_count('test/data/openzl_container_v2.zl'), count(*), sum(id), sum(d), count(DISTINCT s)
+FROM read_openzl('test/data/openzl_container_v2.zl');
+----
+6	60000	1799970000	449992500.00	97

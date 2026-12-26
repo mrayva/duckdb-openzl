@@ -1,4 +1,5 @@
 #include "openzl_bridge.hpp"
+#include "openzl_columns.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -30,6 +31,8 @@ namespace {
 
 constexpr char kContainerMagic[8] = {'O', 'Z', 'L', 'C', 'H', 'N', 'K', '1'};
 constexpr char kContainerMagic2[8] = {'O', 'Z', 'L', 'C', 'H', 'N', 'K', '2'};
+// Version 3: the version-2 layout, but a chunk may be a column bundle (openzl_columns.hpp) instead of one frame.
+constexpr char kContainerMagic3[8] = {'O', 'Z', 'L', 'C', 'H', 'N', 'K', '3'};
 constexpr uint64_t kMagicLen = 8;
 
 void PutLE64(std::string &s, uint64_t v) {
@@ -66,6 +69,9 @@ bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<Chun
 	} else if (std::memcmp(head.data(), kContainerMagic2, kMagicLen) == 0) {
 		version = 2;
 		magic = kContainerMagic2;
+	} else if (std::memcmp(head.data(), kContainerMagic3, kMagicLen) == 0) {
+		version = 3;
+		magic = kContainerMagic3;
 	} else {
 		return false;
 	}
@@ -90,7 +96,7 @@ bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<Chun
 	for (uint64_t i = 0; i < count; i++) {
 		const char *e = index.data() + entry * i;
 		ChunkRange r {GetLE64(e), GetLE64(e + 8)};
-		if (version == 2) {
+		if (version >= 2) {
 			r.raw_size = GetLE64(e + 16);
 			r.footer_offset = GetLE64(e + 24);
 			r.footer_length = GetLE64(e + 32);
@@ -137,6 +143,9 @@ bool ReadContainerIndex(const std::string &path, std::vector<ChunkRange> &out) {
 }
 
 std::string DecompressFrame(const std::string &frame, const std::string &label) {
+	if (IsColumnBundle(frame)) {
+		return ReassembleBundle(frame, label);
+	}
 	try {
 		openzl::DCtx dctx;
 		return dctx.decompressSerial(frame);
@@ -174,13 +183,7 @@ std::string DecompressChunkToBuffer(const std::string &path, size_t index) {
 			throw Error("openzl_bridge: error reading chunk " + std::to_string(index) + " of " + path);
 		}
 	}
-	try {
-		openzl::DCtx dctx;
-		return dctx.decompressSerial(frame);
-	} catch (const std::exception &e) {
-		throw Error("openzl_bridge: decompress failed for chunk " + std::to_string(index) + " of " + path + ": " +
-		            e.what());
-	}
+	return DecompressFrame(frame, "chunk " + std::to_string(index) + " of " + path);
 }
 
 namespace {
@@ -235,8 +238,8 @@ ChunkedArchiveWriter::~ChunkedArchiveWriter() {
 }
 
 void ChunkedArchiveWriter::SetContainerVersion(int version) {
-	if (version != 1 && version != 2) {
-		throw Error("openzl_bridge: container version must be 1 or 2, got " + std::to_string(version));
+	if (version < 1 || version > 3) {
+		throw Error("openzl_bridge: container version must be 1, 2 or 3, got " + std::to_string(version));
 	}
 	if (num_chunks_) {
 		throw Error("openzl_bridge: container version must be set before the first chunk");
@@ -252,7 +255,7 @@ void ChunkedArchiveWriter::Append(const std::string &compressed_frame, uint64_t 
 	// Version 2: always a container; footers follow the frames, the index follows the footers.
 	if (!sink_) {
 		sink_ = open_sink_();
-		sink_->Write(kContainerMagic2, kMagicLen);
+		sink_->Write(version_ == 3 ? kContainerMagic3 : kContainerMagic2, kMagicLen);
 		pos_ = kMagicLen;
 	}
 	num_chunks_++;
@@ -266,8 +269,8 @@ void ChunkedArchiveWriter::Append(const std::string &compressed_frame, uint64_t 
 }
 
 void ChunkedArchiveWriter::Append(const std::string &compressed_frame) {
-	if (version_ == 2) {
-		throw Error("openzl_bridge: container version 2 needs each chunk's size and parquet footer");
+	if (version_ >= 2) {
+		throw Error("openzl_bridge: container versions 2 and 3 need each chunk's size and parquet footer");
 	}
 	num_chunks_++;
 	if (num_chunks_ == 1) {
@@ -293,7 +296,7 @@ void ChunkedArchiveWriter::Finish() {
 	if (num_chunks_ == 0) {
 		throw Error("openzl_bridge: cannot finish an archive with no chunks: " + path_);
 	}
-	if (version_ == 2) {
+	if (version_ >= 2) {
 		std::string tail;
 		for (size_t i = 0; i < ranges_.size(); i++) {
 			ranges_[i].footer_offset = ranges_[i].footer_length ? pos_ : 0;
@@ -308,7 +311,7 @@ void ChunkedArchiveWriter::Finish() {
 			PutLE64(tail, r.footer_length);
 		}
 		PutLE64(tail, ranges_.size());
-		tail.append(kContainerMagic2, kMagicLen);
+		tail.append(version_ == 3 ? kContainerMagic3 : kContainerMagic2, kMagicLen);
 		sink_->Write(tail.data(), tail.size());
 	} else if (num_chunks_ == 1) {
 		// A one-chunk table stays a plain single-frame archive (no container).

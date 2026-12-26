@@ -48,8 +48,19 @@ struct OpenzlChunkData {
 	string label;
 	std::shared_ptr<const string> data;
 
+	// Container version 3: the chunk may be a column bundle (openzl_columns.hpp). Probed on the first data read;
+	// then each column decompresses on its own, the first time a read touches it.
+	bool probed = false;
+	struct Bundle;
+	std::shared_ptr<Bundle> bundle;
+
 	uint64_t Size();
 	const string &Data();
+	// True if this chunk is a column bundle (probing it on first call).
+	bool IsBundle();
+	void ReadBundle(char *out, uint64_t n, uint64_t location);
+	// Decompressed bytes this chunk holds (whole chunk or columns), for the cross-query cache.
+	uint64_t CachedBytes();
 };
 
 class OpenzlFileHandle : public FileHandle {
