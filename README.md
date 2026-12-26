@@ -145,6 +145,8 @@ See "How the ergonomics functions work" below for the mechanism.
 
 ## Training
 
+> Not on the MinGW Windows build: see [Known limitations](#known-limitations).
+
 OpenZL's generic "parquet" graph (what every call above uses by default) is
 untuned -- the same graph regardless of what's actually in the data. OpenZL
 separately ships an offline **training** pipeline that searches for a better
@@ -377,10 +379,12 @@ Two build gotchas worth knowing if you touch this again:
 
 ## Known limitations
 
-- **Compression level 1 crashes intermittently on the MinGW Windows build** (a segfault deep in OpenZL's graph
-  recursion on a compression thread). It is not reproducible on Linux: clean under AddressSanitizer and valgrind, and
-  with a 512KB stack. 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help. CI skips
-  the level-1 tests on Windows (`test/sql/openzl_level1.test`); use the default level (9) there.
+- **Windows (MinGW): use the default compression level, and don't train.** On the MinGW build, OpenZL crashes
+  intermittently at non-default compression levels (`COMPRESSION_LEVEL` / `openzl_compression_level` other than 9; seen
+  at 1 and 5) and in `openzl_train`: a segfault deep in its graph recursion on a compression thread. Default-level
+  compression and all reads work. None of it reproduces on Linux: clean under AddressSanitizer and valgrind, and with a
+  512KB stack; 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help on Windows. CI
+  runs those tests (`test/sql/openzl_training_levels.test`) everywhere except Windows.
 - **OpenZL parquet graph overrun (patched).** A one-element heap overrun when a parquet segment holds only data pages
   (meta/openzl#1447) is fixed by `patches/openzl-parquet-graph-tags-bound.patch`, applied like the patch below.
 - **Compression size ceiling (root-caused, patched, guard still conservative).**
@@ -567,7 +571,8 @@ COPY big TO 'big.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 50000);  -- row groups of ~5
 and `openzl_train` whenever the call doesn't give its own level (an explicit
 `COMPRESSION_LEVEL` / `compression_level` always wins). Higher is not
 necessarily smaller: on one synthetic table level 1 gave 51.9MB and level 9
-gave 57.4MB, so it's worth measuring on your data. `ROW_GROUP_SIZE` and
+gave 57.4MB, so it's worth measuring on your data (not on the MinGW Windows build, which should keep the default level:
+see [Known limitations](#known-limitations)). `ROW_GROUP_SIZE` and
 `ROW_GROUP_SIZE_BYTES` size the parquet row groups, which sets how
 far a chunk can overshoot `CHUNK_SIZE_BYTES` and how much the writer buffers.
 

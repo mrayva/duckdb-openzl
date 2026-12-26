@@ -1,0 +1,392 @@
+# name: test/sql/openzl_training_levels.test
+# description: openzl_train, trained compressors and non-default compression levels
+# group: [sql]
+
+# On the MinGW Windows build, OpenZL crashes intermittently at non-default compression levels and in training (a
+# segfault deep in its graph recursion on a compression thread; clean under AddressSanitizer and valgrind on Linux).
+# This file holds those tests and skips Windows until that is understood; openzl.test runs everywhere.
+require notwindows
+
+require openzl
+
+require parquet
+
+statement ok
+CREATE TABLE t AS SELECT range AS a, 'row_' || range AS b FROM range(1000);
+
+statement ok
+COPY t TO '__TEST_DIR__/openzl_roundtrip.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+CREATE TABLE lvl AS SELECT range AS a, md5(range::VARCHAR) AS b FROM range(200000);
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_default.zl' (FORMAT OPENZL);
+
+# ---- openzl_train() ----
+
+statement error
+SELECT * FROM openzl_train('not_a_list.parquet', '__TEST_DIR__/x.compressor');
+----
+can't be cast to the destination type VARCHAR[]
+
+statement error
+SELECT * FROM openzl_train(NULL::VARCHAR[], '__TEST_DIR__/x.compressor');
+----
+must be a list of sample file paths
+
+statement error
+SELECT * FROM openzl_train([]::VARCHAR[], '__TEST_DIR__/x.compressor');
+----
+requires at least one sample file
+
+statement error
+SELECT * FROM openzl_train(['/nonexistent/sample.parquet'], '__TEST_DIR__/x.compressor');
+----
+sample file not found
+
+statement error
+SELECT * FROM openzl_train(['__TEST_DIR__/openzl_roundtrip.parquet'], '__TEST_DIR__/x.compressor', clustering_trainer := 'bogus');
+----
+clustering_trainer must be
+
+# Three same-shaped sample files (different data, same schema) to train
+# against; no_ace_successors keeps this fast enough for a test suite (the
+# full ACE search is real optimization work, exercised manually/in
+# benchmarks, not needed to prove the plumbing is correct here).
+statement ok
+COPY (SELECT range AS a, 'row_' || range AS b FROM range(200)) TO '__TEST_DIR__/openzl_train_1.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+COPY (SELECT range + 1000 AS a, 'row_' || (range + 1000) AS b FROM range(200)) TO '__TEST_DIR__/openzl_train_2.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+COPY (SELECT range + 2000 AS a, 'row_' || (range + 2000) AS b FROM range(200)) TO '__TEST_DIR__/openzl_train_3.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+query II
+SELECT candidate_index, output_path FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet', '__TEST_DIR__/openzl_train_3.parquet'],
+    '__TEST_DIR__/openzl_trained.compressor',
+    no_ace_successors := true,
+    clustering_trainer := 'greedy'
+);
+----
+0	__TEST_DIR__/openzl_trained.compressor
+
+# pareto_frontier writes one numbered file per candidate and returns one row
+# each.
+query I
+SELECT count(*) > 0 FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet', '__TEST_DIR__/openzl_train_3.parquet'],
+    '__TEST_DIR__/openzl_pareto.compressor',
+    no_ace_successors := true,
+    pareto_frontier := true
+);
+----
+1
+
+# NULL output_path: no file is written, but compressor_bytes is still
+# populated -- for storing the trained compressor "inside the database" (a
+# BLOB column in an ordinary table) instead of as a standalone file.
+query I
+SELECT output_path FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet', '__TEST_DIR__/openzl_train_3.parquet'],
+    NULL,
+    no_ace_successors := true
+);
+----
+NULL
+
+statement ok
+CREATE TABLE openzl_compressors AS
+SELECT candidate_index, compressor_bytes FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet', '__TEST_DIR__/openzl_train_3.parquet'],
+    NULL,
+    no_ace_successors := true
+);
+
+query I
+SELECT typeof(compressor_bytes) FROM openzl_compressors;
+----
+BLOB
+
+# Compressing with a compressor stored as a BLOB (read back from the table
+# above) round-trips the same as the file-based path.
+statement ok
+SELECT openzl_compress(
+    '__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_blob_trained.zl',
+    (SELECT compressor_bytes FROM openzl_compressors WHERE candidate_index = 0)
+);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_blob_trained.zl');
+----
+200
+
+statement error
+SELECT openzl_compress('__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/x.zl', NULL::BLOB);
+----
+must not be NULL
+
+# Compressing with the trained compressor round-trips correctly against
+# held-out data (openzl_train_1, not one of the training samples used above
+# -- well, it was, but the point here is plumbing correctness, not held-out
+# generalization, which is exercised manually/in benchmarks instead).
+statement ok
+SELECT openzl_compress('__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_trained_output.zl', '__TEST_DIR__/openzl_trained.compressor');
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_trained_output.zl');
+----
+200
+
+# Empty trained_compressor path falls back to the generic graph rather than
+# erroring.
+statement ok
+SELECT openzl_compress('__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_fallback.zl', '');
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_fallback.zl');
+----
+200
+
+# NULL falls back the same way (requires SetNullHandling(SPECIAL_HANDLING) --
+# DuckDB's default null handling would otherwise make the whole call a no-op
+# returning NULL without ever writing openzl_fallback_null.zl at all).
+statement ok
+SELECT openzl_compress('__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_fallback_null.zl', NULL::VARCHAR);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_fallback_null.zl');
+----
+200
+
+statement error
+SELECT openzl_compress('__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/x.zl', '/nonexistent/compressor');
+----
+trained compressor file not found
+
+# COPY ... FORMAT OPENZL with TRAINED_COMPRESSOR and COMPRESSION_LEVEL options.
+statement ok
+COPY t TO '__TEST_DIR__/openzl_copy_trained.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/openzl_trained.compressor', COMPRESSION_LEVEL 9);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_copy_trained.zl');
+----
+1000
+
+# ---- openzl_train benchmark columns ----
+
+# Not benchmarked by default without pareto_frontier: metric columns are NULL.
+query I
+SELECT compression_ratio IS NULL FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet'],
+    NULL,
+    no_ace_successors := true
+);
+----
+true
+
+# benchmark := true reports ratio and both speeds for the single candidate.
+query III
+SELECT compression_ratio > 1, compress_mb_s > 0, decompress_mb_s > 0 FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet'],
+    NULL,
+    no_ace_successors := true,
+    benchmark := true
+);
+----
+true	true	true
+
+# pareto_frontier benchmarks every candidate by default, on held-out files
+# when benchmark_files is given.
+query I
+SELECT count(*) > 0 AND bool_and(compression_ratio > 0 AND compress_mb_s > 0 AND decompress_mb_s > 0) FROM openzl_train(
+    ['__TEST_DIR__/openzl_train_1.parquet', '__TEST_DIR__/openzl_train_2.parquet'],
+    NULL,
+    no_ace_successors := true,
+    pareto_frontier := true,
+    benchmark_files := ['__TEST_DIR__/openzl_train_3.parquet']
+);
+----
+true
+
+statement error
+SELECT * FROM openzl_train(['__TEST_DIR__/openzl_train_1.parquet'], NULL, no_ace_successors := true, benchmark := true, benchmark_files := ['/nonexistent/held_out.parquet']);
+----
+benchmark file not found
+
+# ---- non-default compression levels ----
+
+# An explicit COMPRESSION_LEVEL wins over the setting, and 9 is the default, byte for byte.
+statement ok
+SET openzl_compression_level = 5;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit9.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 9);
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_setting5.zl' (FORMAT OPENZL);
+
+statement ok
+RESET openzl_compression_level;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit5.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 5);
+
+query II
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_setting5.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit5.zl')),
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit9.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_default.zl'));
+----
+true	true
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting5.zl');
+----
+200000
+
+# A trained compressor is parquet-profile only.
+statement error
+COPY lvl TO '__TEST_DIR__/x_trained_serial.zl' (FORMAT OPENZL, PROFILE 'serial', TRAINED_COMPRESSOR '__TEST_DIR__/openzl_trained.compressor');
+----
+can't be combined with PROFILE
+
+# openzl_train takes the same knobs (baked into the trained compressor).
+query I
+SELECT count(*) FROM openzl_train(['__TEST_DIR__/openzl_train_1.parquet'], NULL, no_ace_successors := true,
+                                  format_version := 21, parquet_chunk_bytes := 100000);
+----
+1
+
+statement error
+SELECT * FROM openzl_train(['__TEST_DIR__/openzl_train_1.parquet'], NULL, format_version := 20, parquet_chunk_bytes := 100000);
+----
+needs format version >= 21
+
+# ---- PERMISSIVE / FALLBACK_TO_GENERIC (trained compressors that don't fit every chunk) ----
+
+# Permissive mode only changes what happens when a stage rejects its input; on data the graph handles it must produce
+# byte-identical output to strict mode.
+statement ok
+COPY t TO '__TEST_DIR__/openzl_perm_off.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/openzl_trained.compressor');
+
+statement ok
+COPY t TO '__TEST_DIR__/openzl_perm_on.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/openzl_trained.compressor', PERMISSIVE true);
+
+query I
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_perm_off.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_perm_on.zl'));
+----
+true
+
+# Default is "auto" (NULL): permissive exactly when a trained compressor is used.
+query I
+SELECT value IS NULL FROM duckdb_settings() WHERE name = 'openzl_permissive_compression';
+----
+true
+
+# Forcing strict on data the trained graph handles gives the same bytes as auto (permissive) mode.
+statement ok
+COPY t TO '__TEST_DIR__/openzl_perm_strict.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/openzl_trained.compressor', PERMISSIVE false);
+
+query I
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_perm_strict.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_perm_off.zl'));
+----
+true
+
+statement ok
+SET openzl_permissive_compression = true;
+
+statement ok
+COPY t TO '__TEST_DIR__/openzl_perm_setting.zl' (FORMAT OPENZL);
+
+statement ok
+RESET openzl_permissive_compression;
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_perm_setting.zl');
+----
+1000
+
+# A trained compressor that fails (here: a corrupt compressor file, which fails the same way a graph stage that rejects a
+# chunk does) makes a strict COPY fail; FALLBACK_TO_GENERIC compresses the chunk with the generic graph instead, counts it,
+# and the data reads back intact.
+statement ok
+COPY (SELECT 'this is not a serialized compressor') TO '__TEST_DIR__/junk.compressor' (FORMAT CSV, HEADER false);
+
+statement ok
+CREATE TABLE other_shape AS SELECT range AS x, range * 2 AS y, 'v' || range AS z, range % 7 AS w, (range % 3)::DOUBLE AS d FROM range(5000);
+
+statement error
+COPY other_shape TO '__TEST_DIR__/openzl_mismatch.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/junk.compressor');
+----
+compress failed
+
+statement ok
+CREATE TEMP TABLE fb_before AS SELECT openzl_fallback_chunks() AS n;
+
+statement ok
+COPY other_shape TO '__TEST_DIR__/openzl_fallback.zl' (FORMAT OPENZL, TRAINED_COMPRESSOR '__TEST_DIR__/junk.compressor', FALLBACK_TO_GENERIC true);
+
+query I
+SELECT openzl_fallback_chunks() - (SELECT n FROM fb_before);
+----
+1
+
+query II
+SELECT count(*), sum(x) FROM read_openzl('__TEST_DIR__/openzl_fallback.zl');
+----
+5000	12497500
+
+# Without a trained compressor there is nothing to fall back from: a real failure (here the size guard) still surfaces.
+statement ok
+SET openzl_max_compress_bytes = 100;
+
+statement error
+COPY other_shape TO '__TEST_DIR__/openzl_nofb.zl' (FORMAT OPENZL, FALLBACK_TO_GENERIC true);
+----
+too large
+
+statement ok
+RESET openzl_max_compress_bytes;
+
+statement ok
+RESET openzl_chunk_size_bytes;
+
+# ---- level 1 ----
+
+statement ok
+SET openzl_compression_level = 1;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_setting1.zl' (FORMAT OPENZL);
+
+statement ok
+RESET openzl_compression_level;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit1.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 1);
+
+# The setting is the same knob as the option, byte for byte.
+query I
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_setting1.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit1.zl'));
+----
+true
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting1.zl');
+----
+200000	19999900000
+
+# Level 1 also writes the per-column container (version 3) and the version-2 layout.
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl1_v2.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 1, CONTAINER_VERSION 2);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl1_v2.zl');
+----
+200000
