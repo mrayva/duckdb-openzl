@@ -8,6 +8,7 @@
 #include <atomic>
 #include <list>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #ifdef _WIN32
 #include <sys/stat.h>
@@ -367,6 +368,10 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_container_version", v) && !v.IsNull()) {
 			s.container_version = static_cast<int>(v.GetValue<int64_t>());
 		}
+		if (FileOpener::TryGetCurrentSetting(opener, "openzl_compress_threads", v) && !v.IsNull() &&
+		    v.GetValue<int64_t>() > 0) {
+			s.compress_threads = static_cast<size_t>(v.GetValue<int64_t>());
+		}
 		if (FileOpener::TryGetCurrentSetting(opener, "openzl_parquet_chunk_bytes", v) && !v.IsNull()) {
 			auto bytes = v.GetValue<int64_t>();
 			s.graph.parquet_chunk_bytes =
@@ -470,17 +475,19 @@ void OpenzlFileHandle::Close() {
 	bool bundled = false;
 	if (write_settings.container_version == 3) {
 		// Container version 3: one frame per parquet column (see openzl_columns.hpp); anything that can't be split
-		// (not parquet, nested schema, ...) is stored as one frame below.
+		// (not parquet, encrypted, ...) is stored as one frame below.
 		openzl_bridge::ColumnSplit split;
 		if (openzl_bridge::SplitParquetColumns(*write_buffer, split)) {
 			try {
-				std::vector<string> frames;
-				for (auto &mini : split.minis) {
-					frames.push_back(openzl_bridge::CompressParquetBytesToString(
-					    mini, string(), write_settings.compression_level, write_settings.max_compress_bytes,
-					    write_settings.graph));
+				size_t threads = write_settings.compress_threads;
+				if (threads == 0) {
+					threads = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
 				}
-				compressed = openzl_bridge::BuildColumnBundle(split, frames);
+				compressed = openzl_bridge::CompressColumnsToBundle(split, threads, [&](const string &mini) {
+					return openzl_bridge::CompressParquetBytesToString(mini, string(), write_settings.compression_level,
+					                                                   write_settings.max_compress_bytes,
+					                                                   write_settings.graph);
+				});
 				bundled = true;
 			} catch (const openzl_bridge::Error &) {
 				// fall through to a single frame

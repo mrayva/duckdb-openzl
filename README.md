@@ -633,9 +633,16 @@ chunks, 4 threads, best of 3:
 | 3 columns, `GROUP BY Symbol` | 1.07s | **0.19s** |
 | all 30 columns hashed | 2.59s | 2.54s |
 | size | 308.5MB | 312.2MB (+1.2%) |
-| write | 13.1s | 15.8s |
+| write | 13.1s | 7.5s |
 
-Nested columns (lists, structs, maps) and chunks written with `TRAINED_COMPRESSOR` are stored as one frame, as in version 2.
+The columns of a chunk compress in parallel (`openzl_compress_threads` at a time), which is why version 3 writes faster;
+a single-chunk write (an `openzl://` file, a DuckLake data file, `CHUNK_SIZE_BYTES 0`) of 2M NBBO rows took 2.2s instead
+of 4.6s. Nested columns split per top-level column: a struct, list or map keeps all its leaves in one frame, so reading
+`s.x` decompresses the struct `s` and nothing else. On a 54MB table of per-symbol lists and structs (+1.35% size):
+`count(DISTINCT Symbol)` 0.23s -> 0.04s, `sum(info.n)` (one struct field) 0.23s -> 0.13s, `sum(list_sum(bids))` 0.63s ->
+0.28s. (DuckDB registers no prefetch range for some nested readers, so a nested column chunk under 1MB can also pull in
+its neighbour's frame through DuckDB's 1MB read-ahead.) Chunks written with `TRAINED_COMPRESSOR` are stored as one
+frame, as in version 2.
 Version 3 archives need this release or later to read. `openzl_decompressed_chunks()` counts one per column frame.
 
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
@@ -652,8 +659,9 @@ previous `duckdb-2.0` release (`49fdbe8fb1`; chunked, plain and `openzl://` file
 reads frame format versions up to 27 while this one writes 28 by default: for an archive that `main` must read, write
 `(FORMAT OPENZL, CONTAINER_VERSION 1, FORMAT_VERSION 27)`; for the previous `duckdb-2.0` release, `CONTAINER_VERSION 2`.
 
-What still differs from plain parquet: every reader needs this extension; nested columns are not split per column (reading
-any of them decompresses the whole chunk); and no engine besides DuckDB-with-this-extension reads `.zl`.
+What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads for a
+whole chunk (all of its row groups), where parquet can skip single row groups and pages inside it; writes are slower than
+zstd parquet; and no engine besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 
@@ -694,8 +702,9 @@ threads, Route A, stock DuckLake on DuckDB v2.0.1; frames decompressed in parent
 | size | 572MB | 307MB | 308MB | 298MB | 299MB | 300MB |
 
 So keep the default container version, and set `CALL lk.set_option('target_file_size', '16MB')` (or similar) on a DuckLake
-you'll pack. Repacking the 32 files took 17s with `--workers 4` (22s with version 3). Stock DuckLake on DuckDB 2.0 accepts `set_option('parquet_dictionary_size_limit', 0)` but ignores
-it (its files still have dictionary pages), so Route B still needs the patched DuckLake.
+you'll pack. Repacking the 32 files took 17s with `--workers 4`. Stock DuckLake on DuckDB 2.0 accepts
+`set_option('parquet_dictionary_size_limit', 0)` but ignores it (its files still have dictionary pages), so Route B still
+needs the patched DuckLake.
 
 Every reader of such a DuckLake needs this extension loaded, and DuckLake itself only supports Parquet officially
 (duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer.

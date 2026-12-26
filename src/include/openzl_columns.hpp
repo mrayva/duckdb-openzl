@@ -2,7 +2,8 @@
 
 // Per-column storage of a canonical parquet chunk ("column bundle", container version 3).
 //
-// A chunk is split into one single-column parquet file per leaf column: the column's chunks from every row group,
+// A chunk is split into one single-column parquet file per top-level column: the column's chunks (for a nested
+// column, all its leaves' chunks) from every row group,
 // byte for byte, behind "PAR1" and in front of a generated one-column footer. Each of those compresses separately
 // with OpenZL's parquet graph, so a reader that needs a few columns decompresses only those. Every byte of the
 // original file maps either into one of the single-column files or into a stored "raw" piece (magic, page indexes,
@@ -37,14 +38,15 @@ struct RawPiece {
 };
 
 struct ColumnSplit {
-	std::vector<std::string> minis; // one single-column canonical parquet file per leaf column
+	std::vector<std::string> minis; // one single-column canonical parquet file per top-level column
 	std::vector<ColumnSegment> segments;
 	std::vector<RawPiece> raw;
 	uint64_t total_size = 0;
 };
 
-// Splits a canonical parquet file per column. Returns false -- leave the chunk whole -- for anything it doesn't
-// handle: nested schemas, encryption, a malformed footer, overlapping or out-of-range column chunks.
+// Splits a canonical parquet file per top-level column (a struct, list or map column keeps all its leaves in one
+// single-column file). Returns false -- leave the chunk whole -- for anything it doesn't handle: encryption, a
+// malformed footer or schema, overlapping or out-of-range column chunks.
 bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out);
 
 // Lays out a bundle from a split and the compressed frame of each single-column file (same order as split.minis).
@@ -69,6 +71,15 @@ struct BundleIndex {
 // Reads a bundle's header and raw pieces with two range reads (offsets relative to the bundle). Throws Error.
 BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,
                             const std::string &label);
+
+// Runs work(i) for i in [0, n) on up to `threads` threads (the caller's included), larger `sizes` first; rethrows the
+// first exception. Helper threads get a 16MB stack, like the COPY compression pool: OpenZL's graph compression nests
+// deeply.
+void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, const std::function<void(size_t)> &work);
+
+// Compresses a split's single-column files with compress(mini) on up to `threads` threads and lays out the bundle.
+std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
+                                    const std::function<std::string(const std::string &)> &compress);
 
 // Rebuilds the original parquet bytes from a whole bundle (decompresses every column). Throws Error.
 std::string ReassembleBundle(const std::string &bundle, const std::string &label);

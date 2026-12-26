@@ -3,9 +3,17 @@
 #include "openzl_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
+#if defined(__MINGW32__) || defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#define OPENZL_COLUMNS_PTHREAD 1
+#endif
 
 namespace openzl_bridge {
 
@@ -357,35 +365,69 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
 	    row_groups->elems.empty()) {
 		return false;
 	}
-	// Flat schemas only: the root's children are all leaves.
-	auto root_children = schema->elems[0].Field(se::NUM_CHILDREN);
-	const size_t n_cols = schema->elems.size() - 1;
-	if (!root_children || static_cast<size_t>(root_children->i) != n_cols) {
-		return false;
-	}
-	for (size_t c = 1; c <= n_cols; c++) {
-		auto nc = schema->elems[c].Field(se::NUM_CHILDREN);
-		if (nc && nc->i != 0) {
+	// The schema is a depth-first list: the root, then each top-level field's subtree. Each top-level field becomes
+	// one single-column file holding its whole subtree (a flat column is a one-leaf subtree; a struct, list or map
+	// keeps all its leaves together). Column chunks are per leaf, in the same depth-first order.
+	struct Field {
+		size_t schema_begin, schema_end; // [begin, end) in the schema list
+		size_t leaf_begin, leaf_end;     // [begin, end) among the leaves
+	};
+	std::vector<Field> fields;
+	size_t n_leaves = 0;
+	{
+		auto root_children = schema->elems[0].Field(se::NUM_CHILDREN);
+		if (!root_children || root_children->i <= 0) {
+			return false;
+		}
+		size_t pos = 1;
+		for (int64_t f = 0; f < root_children->i; f++) {
+			Field field {pos, pos, n_leaves, n_leaves};
+			size_t pending = 1; // schema elements still to visit in this subtree
+			while (pending > 0) {
+				if (pos >= schema->elems.size()) {
+					return false;
+				}
+				auto nc = schema->elems[pos].Field(se::NUM_CHILDREN);
+				const int64_t children = nc ? nc->i : 0;
+				if (children < 0 || children > 100000) {
+					return false;
+				}
+				pending--;
+				if (children == 0) {
+					n_leaves++;
+				} else {
+					pending += static_cast<size_t>(children);
+				}
+				pos++;
+			}
+			field.schema_end = pos;
+			field.leaf_end = n_leaves;
+			fields.push_back(field);
+		}
+		if (pos != schema->elems.size() || n_leaves == 0) {
 			return false;
 		}
 	}
+	const size_t n_cols = fields.size();
 	auto orders = meta.Field(fmd::COLUMN_ORDERS);
-	if (orders && orders->elems.size() != n_cols) {
+	if (orders && orders->elems.size() != n_leaves) {
 		return false;
 	}
 
 	struct Range {
 		uint64_t start, length;
-		size_t col;
+		size_t leaf;
+		size_t row_group;
 	};
-	std::vector<Range> ranges;
-	std::vector<std::vector<TValue>> col_chunks(n_cols); // per column: its ColumnChunk in each row group
+	std::vector<Range> ranges; // row-group major, leaves in schema order (the order parquet writers lay them out)
+	std::vector<std::vector<TValue>> leaf_chunks(n_leaves); // per leaf: its ColumnChunk in each row group
+	size_t row_group_index = 0;
 	for (auto &group : row_groups->elems) {
 		auto cols = group.Field(rg::COLUMNS);
-		if (!cols || cols->elems.size() != n_cols) {
+		if (!cols || cols->elems.size() != n_leaves) {
 			return false;
 		}
-		for (size_t c = 0; c < n_cols; c++) {
+		for (size_t c = 0; c < n_leaves; c++) {
 			auto &chunk = cols->elems[c];
 			if (chunk.Field(cc::FILE_PATH) || chunk.Field(cc::CRYPTO) || chunk.Field(cc::ENCRYPTED_METADATA)) {
 				return false;
@@ -404,9 +446,10 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
 			if (start < 4 || static_cast<uint64_t>(start) + static_cast<uint64_t>(tcs->i) > footer_start) {
 				return false;
 			}
-			ranges.push_back({static_cast<uint64_t>(start), static_cast<uint64_t>(tcs->i), c});
-			col_chunks[c].push_back(chunk);
+			ranges.push_back({static_cast<uint64_t>(start), static_cast<uint64_t>(tcs->i), c, row_group_index});
+			leaf_chunks[c].push_back(chunk);
 		}
+		row_group_index++;
 	}
 	// Column chunks must not overlap.
 	std::vector<Range> sorted = ranges;
@@ -421,69 +464,78 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out) {
 	split.total_size = n;
 	split.minis.resize(n_cols);
 	for (size_t c = 0; c < n_cols; c++) {
+		const Field &field = fields[c];
 		std::string mini = "PAR1";
 		TValue groups;
 		groups.type = CT_LIST;
 		groups.elem_type = CT_STRUCT;
-		size_t r = 0;
-		for (auto &range : ranges) {
-			if (range.col != c) {
-				continue;
-			}
-			const uint64_t new_start = mini.size();
-			const int64_t shift = static_cast<int64_t>(new_start) - static_cast<int64_t>(range.start);
-			split.segments.push_back({range.start, range.length, c, new_start});
-			mini.append(parquet, range.start, range.length);
+		for (size_t r = 0; r < row_groups->elems.size(); r++) {
+			TValue group = row_groups->elems[r];
+			auto cols = group.Field(rg::COLUMNS);
+			cols->elems.clear();
+			int64_t byte_size = 0, compressed_size = 0;
+			uint64_t first_start = 0;
+			for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
+				const Range &range = ranges[r * n_leaves + leaf];
+				const uint64_t new_start = mini.size();
+				if (leaf == field.leaf_begin) {
+					first_start = new_start;
+				}
+				const int64_t shift = static_cast<int64_t>(new_start) - static_cast<int64_t>(range.start);
+				split.segments.push_back({range.start, range.length, c, new_start});
+				mini.append(parquet, range.start, range.length);
 
-			TValue chunk = col_chunks[c][r];
-			auto md = chunk.Field(cc::META_DATA);
-			for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
-				if (auto f = md->Field(id)) {
+				TValue chunk = leaf_chunks[leaf][r];
+				auto md = chunk.Field(cc::META_DATA);
+				for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
+					if (auto f = md->Field(id)) {
+						if (f->i > 0) {
+							f->i += shift;
+						}
+					}
+				}
+				md->Remove(cmd::BLOOM_FILTER_OFFSET);
+				md->Remove(cmd::BLOOM_FILTER_LENGTH);
+				if (auto f = chunk.Field(cc::FILE_OFFSET)) {
 					if (f->i > 0) {
 						f->i += shift;
 					}
 				}
-			}
-			md->Remove(cmd::BLOOM_FILTER_OFFSET);
-			md->Remove(cmd::BLOOM_FILTER_LENGTH);
-			if (auto f = chunk.Field(cc::FILE_OFFSET)) {
-				if (f->i > 0) {
-					f->i += shift;
+				for (int16_t id : {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET,
+				                   cc::COLUMN_INDEX_LENGTH}) {
+					chunk.Remove(id);
 				}
+				auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
+				byte_size += tus ? tus->i : static_cast<int64_t>(range.length);
+				compressed_size += static_cast<int64_t>(range.length);
+				cols->elems.push_back(std::move(chunk));
 			}
-			for (int16_t id :
-			     {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET, cc::COLUMN_INDEX_LENGTH}) {
-				chunk.Remove(id);
-			}
-			TValue group = row_groups->elems[r];
-			auto cols = group.Field(rg::COLUMNS);
-			cols->elems.clear();
-			cols->elems.push_back(chunk);
 			group.Remove(rg::SORTING_COLUMNS);
-			auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
-			group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, tus ? tus->i : static_cast<int64_t>(range.length));
+			group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, byte_size);
 			if (group.Field(rg::FILE_OFFSET)) {
-				group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(new_start));
+				group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(first_start));
 			}
 			if (group.Field(rg::TOTAL_COMPRESSED_SIZE)) {
-				group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, static_cast<int64_t>(range.length));
+				group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, compressed_size);
 			}
 			groups.elems.push_back(std::move(group));
-			r++;
 		}
 		TValue m = meta;
 		auto ms = m.Field(fmd::SCHEMA);
 		TValue root = ms->elems[0];
 		root.SetInt(se::NUM_CHILDREN, CT_I32, 1);
-		TValue leaf = ms->elems[c + 1];
+		std::vector<TValue> subtree(ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_begin),
+		                            ms->elems.begin() + static_cast<std::ptrdiff_t>(field.schema_end));
 		ms->elems.clear();
 		ms->elems.push_back(std::move(root));
-		ms->elems.push_back(std::move(leaf));
+		for (auto &element : subtree) {
+			ms->elems.push_back(std::move(element));
+		}
 		*m.Field(fmd::ROW_GROUPS) = std::move(groups);
 		if (auto mo = m.Field(fmd::COLUMN_ORDERS)) {
-			TValue order = mo->elems[c];
-			mo->elems.clear();
-			mo->elems.push_back(std::move(order));
+			std::vector<TValue> kept(mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_begin),
+			                         mo->elems.begin() + static_cast<std::ptrdiff_t>(field.leaf_end));
+			mo->elems = std::move(kept);
 		}
 		TWriter writer;
 		writer.WriteStruct(m);
@@ -635,6 +687,98 @@ BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::str
 	std::sort(index.raw.begin(), index.raw.end(),
 	          [](const RawPiece &a, const RawPiece &b) { return a.logical_start < b.logical_start; });
 	return index;
+}
+
+namespace {
+struct ParallelState {
+	std::vector<size_t> order;
+	std::atomic<size_t> next {0};
+	const std::function<void(size_t)> *work = nullptr;
+	std::mutex lock;
+	std::exception_ptr error;
+
+	void Run() {
+		while (true) {
+			size_t k = next.fetch_add(1);
+			if (k >= order.size()) {
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				if (error) {
+					return;
+				}
+			}
+			try {
+				(*work)(order[k]);
+			} catch (...) {
+				std::lock_guard<std::mutex> guard(lock);
+				if (!error) {
+					error = std::current_exception();
+				}
+			}
+		}
+	}
+};
+} // namespace
+
+void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, const std::function<void(size_t)> &work) {
+	ParallelState state;
+	state.work = &work;
+	for (size_t i = 0; i < n; i++) {
+		state.order.push_back(i);
+	}
+	if (sizes.size() == n) {
+		std::stable_sort(state.order.begin(), state.order.end(),
+		                 [&](size_t a, size_t b) { return sizes[a] > sizes[b]; });
+	}
+	const size_t helpers = std::min(threads, n) > 1 ? std::min(threads, n) - 1 : 0;
+#ifdef OPENZL_COLUMNS_PTHREAD
+	std::vector<pthread_t> started;
+	for (size_t t = 0; t < helpers; t++) {
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 16u << 20);
+		pthread_t id;
+		if (pthread_create(
+		        &id, &attr,
+		        [](void *arg) -> void * {
+			        static_cast<ParallelState *>(arg)->Run();
+			        return nullptr;
+		        },
+		        &state) == 0) {
+			started.push_back(id);
+		}
+		pthread_attr_destroy(&attr);
+	}
+	state.Run();
+	for (auto &id : started) {
+		pthread_join(id, nullptr);
+	}
+#else
+	std::vector<std::thread> started;
+	for (size_t t = 0; t < helpers; t++) {
+		started.emplace_back([&state]() { state.Run(); });
+	}
+	state.Run();
+	for (auto &th : started) {
+		th.join();
+	}
+#endif
+	if (state.error) {
+		std::rethrow_exception(state.error);
+	}
+}
+
+std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
+                                    const std::function<std::string(const std::string &)> &compress) {
+	std::vector<std::string> frames(split.minis.size());
+	std::vector<size_t> sizes;
+	for (auto &mini : split.minis) {
+		sizes.push_back(mini.size());
+	}
+	ParallelFor(split.minis.size(), threads, sizes, [&](size_t c) { frames[c] = compress(split.minis[c]); });
+	return BuildColumnBundle(split, frames);
 }
 
 std::string ReassembleBundle(const std::string &bundle, const std::string &label) {

@@ -1024,19 +1024,18 @@ static std::string CompressChunkWithFallback(const OpenzlCopyBindData &bind_data
 	                                                   bind_data.max_compress_bytes, bind_data.graph);
 }
 
-// Container version 3: one frame per parquet column (a column bundle), so readers decompress only the columns they
-// read. Falls back to one frame for chunks it can't split (nested schemas, ...) and with a trained compressor,
+// Container version 3: one frame per top-level parquet column (a column bundle), so readers decompress only the
+// columns they read. Falls back to one frame for chunks it can't split and with a trained compressor,
 // which is trained on the whole schema and wouldn't fit single-column files.
 static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std::string &canonical_bytes) {
 	if (bind_data.container_version == 3 && bind_data.trained_compressor_path.empty()) {
 		openzl_bridge::ColumnSplit split;
 		if (openzl_bridge::SplitParquetColumns(canonical_bytes, split)) {
-			std::vector<std::string> frames;
-			frames.reserve(split.minis.size());
-			for (auto &mini : split.minis) {
-				frames.push_back(CompressChunkWithFallback(bind_data, mini));
-			}
-			return openzl_bridge::BuildColumnBundle(split, frames);
+			// The columns compress in parallel (compress_threads at a time): a single chunk -- or the last one, with
+			// nothing left to overlap with -- doesn't wait on one core.
+			return openzl_bridge::CompressColumnsToBundle(
+			    split, bind_data.compress_threads,
+			    [&](const std::string &mini) { return CompressChunkWithFallback(bind_data, mini); });
 		}
 	}
 	return CompressChunkWithFallback(bind_data, canonical_bytes);

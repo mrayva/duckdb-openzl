@@ -844,15 +844,72 @@ SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) = 2 * (SELECT chunks FR
 ----
 true
 
-# Nested columns can't be split: those chunks are stored as one frame and still read back.
+# Nested columns split per top-level column: a list, a struct (with a nested list inside) and a map each keep their
+# leaves together in one frame.
 statement ok
-COPY (SELECT range AS a, [range, range + 1] AS l, {'x': range, 'y': range::VARCHAR} AS st FROM range(50000))
-TO '__TEST_DIR__/openzl_v3_nested.zl' (FORMAT OPENZL, CONTAINER_VERSION 3);
+CREATE TABLE v3nested AS SELECT range AS a, [range, range + 1] AS l,
+    {'x': range, 'y': range::VARCHAR, 'z': [range % 3, NULL]} AS st, MAP {'k' || (range % 5): range} AS m,
+    CASE WHEN range % 4 = 0 THEN NULL ELSE [{'p': range, 'q': 'q' || range}] END AS ls FROM range(50000);
 
-query III
-SELECT sum(a), sum(l[2]), sum(st.x) FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl');
+statement ok
+COPY v3nested TO '__TEST_DIR__/openzl_v3_nested.zl' (FORMAT OPENZL, CONTAINER_VERSION 3);
+
+query I
+SELECT count(*) FROM (SELECT * FROM v3nested EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl'));
 ----
-1249975000	1250025000	1249975000
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl') EXCEPT ALL SELECT * FROM v3nested);
+----
+0
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+# One leaf of a struct: only the struct's frame.
+query I
+SELECT sum(st.x) FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl');
+----
+1249975000
+
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE dc AS SELECT openzl_decompressed_chunks() AS n;
+
+query II
+SELECT sum(l[2]), sum(len(ls)) FROM read_openzl('__TEST_DIR__/openzl_v3_nested.zl');
+----
+1250025000	37500
+
+# Two of the five frames, plus at most one neighbour: DuckDB registers no prefetch range for some nested readers, and
+# its 1MB fallback read-ahead runs into the next column when a column chunk is smaller than that.
+query I
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) BETWEEN 2 AND 3;
+----
+true
+
+# The nested archive is reassembled exactly too.
+statement ok
+SET openzl_container_version = 3;
+
+statement ok
+COPY v3nested TO 'openzl://__TEST_DIR__/openzl_v3_nested_write.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+RESET openzl_container_version;
+
+statement ok
+SELECT openzl_decompress('__TEST_DIR__/openzl_v3_nested_write.zl', '__TEST_DIR__/openzl_v3_nested_out.parquet');
+
+query I
+SELECT count(*) FROM (SELECT * FROM v3nested EXCEPT ALL SELECT * FROM read_parquet('__TEST_DIR__/openzl_v3_nested_out.parquet'));
+----
+0
 
 # openzl:// writes honour openzl_container_version = 3.
 statement ok

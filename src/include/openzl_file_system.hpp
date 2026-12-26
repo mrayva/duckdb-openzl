@@ -29,6 +29,8 @@ struct OpenzlWriteSettings {
 	size_t max_compress_bytes = openzl_bridge::kDefaultMaxCompressBytes;
 	openzl_bridge::GraphOptions graph;
 	int container_version = openzl_bridge::kDefaultContainerVersion;
+	// Container version 3: how many columns compress at once (openzl_compress_threads; 0 = automatic).
+	size_t compress_threads = 0;
 };
 
 // One archive chunk (or a whole single-frame archive) as a readable parquet file, shared by every handle
