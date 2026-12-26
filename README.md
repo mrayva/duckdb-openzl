@@ -658,7 +658,7 @@ frame, as in version 2.
 Version 3 archives need v0.1.0 or later to read. `openzl_decompressed_chunks()` counts one per column frame.
 
 **Column frames per run of row groups** (after v0.1.0; `openzl_column_frame_bytes` / `COLUMN_FRAME_BYTES`, default 1MiB).
-A column's frame covers consecutive row groups only until it holds about 1MiB, so when row-group statistics rule out
+A column's frame covers consecutive row groups only while it stays within about 1MiB, so when row-group statistics rule out
 most of a chunk, a query decompresses only the frames of the row groups it reads -- the same skipping parquet does. Small
 columns and small row groups still compress in large frames (the size is counted per column), and `0` gives one frame per
 column per chunk as in v0.1.0. Same typed NBBO day (sorted by symbol, 160 row groups of 122880 rows), 4 threads, best
@@ -675,6 +675,7 @@ of 3:
 | write | 8.6s | 8.0s | 3.8s |
 
 Smaller frames also spread a single column over more scan threads, which is most of the gain on the unfiltered queries.
+(These numbers predate the read-path changes below; see there for current ones.)
 With 2048-row row groups (2M rows), the size-based runs keep the archive as small as whole-chunk frames (36.7MB vs
 37.3MB) at the same write speed, where one frame per row group would be 27% larger and 17x slower to write. The archive
 layout is unchanged, so v0.1.0 reads these archives.
@@ -709,6 +710,32 @@ trained compressor, and when `FORMAT_VERSION` is pinned below 24 (the serial gra
 unchanged, so v0.1.0 reads these archives. `openzl://` writes of dictionary-encoded parquet now compress per column the
 same way (dictionary columns with the serial graph) instead of falling back to one generic frame.
 
+**Faster numeric column reads** (after v0.1.0). Reading one plain numeric column (`sum(Bid_Price)`) used to take twice
+as long as from zstd parquet. A warm cache showed it was all decompression: with frames already decompressed the archive
+read it in 0.016s, faster than parquet. Two changes:
+
+- *One decompression context per thread.* A fresh OpenZL context per frame re-allocated and page-faulted its stream
+  buffers every time, which cost as much kernel time as decompression itself. Frames up to 4MiB now reuse one context per
+  thread (larger ones, whole v1/v2 chunks, still take a fresh context, so no thread keeps a big chunk's buffers).
+- *Frames capped at the frame size instead of closed once they reach it.* A run of row groups now takes row groups while
+  the column's bytes stay within `COLUMN_FRAME_BYTES` (and always at least one). A numeric column's ~1MB row groups used
+  to pair up into ~2MB frames; frames that fit in L2 decompress much faster. It costs about 1% in size.
+
+Same typed NBBO day, best of 6:
+
+| Query | before, 1 thread | after, 1 thread | zstd parquet, 1 thread | before, 4 threads | after, 4 threads | zstd parquet, 4 threads |
+|---|---|---|---|---|---|---|
+| `sum(Bid_Price)` | 0.108s | **0.047s** | 0.060s | 0.045-0.050s | **0.034s** | 0.020s |
+
+With 4 threads the whole suite stays level or improves: all 30 columns hashed 0.802s -> 0.787s (zstd parquet 0.783s),
+`WHERE Time BETWEEN ...` 0.108s -> 0.105s (0.139s); size 303.5MB -> 306.6MB (zstd parquet 394.7MB), write time unchanged
+(8.4s). What remains on 4 threads is the encoding, not OpenZL: OpenZL's parquet graph takes plain pages only, so DuckDB
+decodes 157MB of plain 8-byte values where zstd parquet's dictionary-encoded column holds 30MB of bit-packed indices, and
+plain-encoded zstd parquet takes 0.033s for the same query. Compression level made no difference to read speed (levels 1,
+5 and 9 all about 0.035s). Where speed matters more than size, a high `DICTIONARY_SIZE_LIMIT` (say 1000000) gives
+numeric columns dictionary pages too: `Bid_Price` alone then reads in 0.017s with 4 threads, the same as zstd parquet,
+but takes 16.9MB instead of 7.4MB (zstd parquet: 16.6MB).
+
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
@@ -732,9 +759,10 @@ fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chu
 builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
-frames of about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes are about 2x
-slower than zstd parquet, and a single plain numeric column reads about 2x slower (`sum(Bid_Price)` above), with full scans
-within ~10%; and no engine besides DuckDB-with-this-extension reads `.zl`.
+frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes are
+about 2x slower than zstd parquet; a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
+`sum(Bid_Price)` above), unless numeric dictionaries are turned on at parquet's size; full scans match; and no engine
+besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 

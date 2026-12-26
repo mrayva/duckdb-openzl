@@ -930,10 +930,12 @@ SELECT sum(a) FROM read_parquet('openzl://__TEST_DIR__/openzl_v3_write.zl');
 ----
 44999850000
 
+# Only column a is decompressed: its three row groups (~983KB, ~983KB, ~437KB) make two frames within the default
+# 1MiB frame size (the short tail joins the second).
 query I
 SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
 ----
-1
+2
 
 query I
 SELECT count(*) FROM (SELECT * FROM v3src EXCEPT ALL SELECT * FROM read_parquet('openzl://__TEST_DIR__/openzl_v3_write.zl'));

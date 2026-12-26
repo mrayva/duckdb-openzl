@@ -11,6 +11,7 @@
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/Exception.hpp"
+#include "openzl/zl_decompress.h"
 #include "openzl/zl_version.h"
 
 #include "custom_parsers/dependency_registration.h"
@@ -142,13 +143,40 @@ bool ReadContainerIndex(const std::string &path, std::vector<ChunkRange> &out) {
 	return ReadContainerIndex(size, read, out, path);
 }
 
+namespace {
+// Decompressed frames up to this size reuse one decompression context per thread. OpenZL's context keeps its stream
+// buffers between calls, so a scan decompressing thousands of ~1MiB column frames doesn't allocate and page-fault them
+// afresh for each (a fresh context per frame spent about as much time in the kernel as in decompression). Larger frames
+// (whole v1/v2 chunks) take a fresh context, so a thread never keeps a big chunk's buffers.
+constexpr size_t kReusedContextMaxBytes = 4u << 20;
+
+std::string DecompressSerialFrame(const std::string &frame) {
+#if !defined(__MINGW32__) // MinGW's thread_local destructors are unreliable in DLLs
+	ZL_Report size = ZL_getDecompressedSize(frame.data(), frame.size());
+	if (!ZL_isError(size) && ZL_validResult(size) <= kReusedContextMaxBytes) {
+		thread_local std::unique_ptr<openzl::DCtx> dctx;
+		if (!dctx) {
+			dctx.reset(new openzl::DCtx());
+		}
+		try {
+			return dctx->decompressSerial(frame);
+		} catch (...) {
+			dctx.reset(); // don't reuse a context that failed midway
+			throw;
+		}
+	}
+#endif
+	openzl::DCtx dctx;
+	return dctx.decompressSerial(frame);
+}
+} // namespace
+
 std::string DecompressFrame(const std::string &frame, const std::string &label) {
 	if (IsColumnBundle(frame)) {
 		return ReassembleBundle(frame, label);
 	}
 	try {
-		openzl::DCtx dctx;
-		return dctx.decompressSerial(frame);
+		return DecompressSerialFrame(frame);
 	} catch (const std::exception &e) {
 		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
 	}
