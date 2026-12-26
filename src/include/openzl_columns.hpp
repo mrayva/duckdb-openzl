@@ -38,7 +38,8 @@ struct RawPiece {
 };
 
 struct ColumnSplit {
-	std::vector<std::string> minis; // one single-column canonical parquet file per top-level column
+	std::vector<std::string> minis;   // one single-column parquet file per top-level column (and run of row groups)
+	std::vector<bool> has_dictionary; // per mini: some of its column chunks have dictionary pages
 	std::vector<ColumnSegment> segments;
 	std::vector<RawPiece> raw;
 	uint64_t total_size = 0;
@@ -83,7 +84,7 @@ void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, con
 
 // Compresses a split's single-column files with compress(mini) on up to `threads` threads and lays out the bundle.
 std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
-                                    const std::function<std::string(const std::string &)> &compress);
+                                    const std::function<std::string(const std::string &, bool)> &compress);
 
 // Rebuilds the original parquet bytes from a whole bundle (decompresses every column). Throws Error.
 std::string ReassembleBundle(const std::string &bundle, const std::string &label);

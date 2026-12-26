@@ -699,16 +699,17 @@ SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
 ----
 0
 
-# A filter that row-group statistics can answer decompresses only the chunk that holds the rows.
+# A filter that row-group statistics can answer decompresses only the chunk that holds the rows: a's frame there, and
+# possibly b's (dictionary-encoded, a few KB, right after a in the file, so DuckDB's 1MB read-ahead can reach it).
 query II
 SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2.zl') WHERE a < 1000;
 ----
 1000	499500
 
 query I
-SELECT openzl_decompressed_chunks() - (SELECT n FROM dc);
+SELECT openzl_decompressed_chunks() - (SELECT n FROM dc) <= 2;
 ----
-1
+true
 
 query II
 SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_v2.zl');
@@ -1069,6 +1070,107 @@ statement error
 COPY rgf TO '__TEST_DIR__/openzl_rgf_bad.zl' (FORMAT OPENZL, COLUMN_FRAME_BYTES -1);
 ----
 COLUMN_FRAME_BYTES must be >= 0
+
+# ---- container version 3: dictionary pages for low-cardinality columns (DICTIONARY_SIZE_LIMIT) ----
+
+# A low-cardinality string column takes dictionary pages by default (automatic limit: row group rows / 120); a
+# high-cardinality one and the numbers stay plain. One chunk, so openzl:// shows the staged parquet's metadata.
+statement ok
+CREATE TABLE dct AS SELECT range AS id, (range * 7919 % 1000003)::DOUBLE / 7 AS price,
+    ['NYSE', 'ARCA', 'BATS', 'IEX'][(range % 4)::BIGINT + 1] AS exch, md5(range::VARCHAR) AS uniq FROM range(300000);
+
+statement ok
+COPY dct TO '__TEST_DIR__/openzl_dict.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0);
+
+query II
+SELECT path_in_schema, bool_or(dictionary_page_offset IS NOT NULL) FROM parquet_metadata('openzl://__TEST_DIR__/openzl_dict.zl')
+GROUP BY 1 ORDER BY 1;
+----
+exch	true
+id	false
+price	false
+uniq	false
+
+query I
+SELECT count(*) FROM (SELECT * FROM dct EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_dict.zl'));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_openzl('__TEST_DIR__/openzl_dict.zl') EXCEPT ALL SELECT * FROM dct);
+----
+0
+
+# Whole-file decompression reassembles the staged file, dictionary pages included.
+statement ok
+SELECT openzl_decompress('__TEST_DIR__/openzl_dict.zl', '__TEST_DIR__/openzl_dict.parquet');
+
+query I
+SELECT count(*) FROM (SELECT * FROM dct EXCEPT ALL SELECT * FROM read_parquet('__TEST_DIR__/openzl_dict.parquet'));
+----
+0
+
+# DICTIONARY_SIZE_LIMIT 0 (or the setting): plain pages only, as in v0.1.0.
+statement ok
+COPY dct TO '__TEST_DIR__/openzl_nodict.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, DICTIONARY_SIZE_LIMIT 0);
+
+query I
+SELECT count(*) FROM parquet_metadata('openzl://__TEST_DIR__/openzl_nodict.zl') WHERE dictionary_page_offset IS NOT NULL;
+----
+0
+
+statement ok
+SET openzl_dictionary_size_limit = 0;
+
+statement ok
+COPY dct TO '__TEST_DIR__/openzl_nodict_setting.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0);
+
+statement ok
+RESET openzl_dictionary_size_limit;
+
+query I
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_nodict_setting.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_nodict.zl'));
+----
+true
+
+# Container version 2 (one frame per chunk, all through the parquet graph) stays plain.
+statement ok
+COPY dct TO '__TEST_DIR__/openzl_dict_v2.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, CONTAINER_VERSION 2);
+
+query I
+SELECT count(*) FROM (SELECT * FROM dct EXCEPT ALL SELECT * FROM read_openzl('__TEST_DIR__/openzl_dict_v2.zl'));
+----
+0
+
+# The serial graph that compresses dictionary columns needs frame format 24+: automatic mode stays plain for an
+# older pinned version, and an explicit limit says why it can't.
+statement ok
+COPY dct TO '__TEST_DIR__/openzl_dict_v20.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, FORMAT_VERSION 20);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_dict_v20.zl');
+----
+300000
+
+statement error
+COPY dct TO '__TEST_DIR__/openzl_dict_v20x.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, FORMAT_VERSION 20, DICTIONARY_SIZE_LIMIT 1000);
+----
+too old for this data
+
+statement error
+COPY dct TO '__TEST_DIR__/openzl_dict_bad.zl' (FORMAT OPENZL, DICTIONARY_SIZE_LIMIT -2);
+----
+DICTIONARY_SIZE_LIMIT must be >= -1
+
+# openzl:// writes of dictionary-encoded parquet: each dictionary column compresses on its own with the serial graph.
+statement ok
+COPY dct TO 'openzl://__TEST_DIR__/openzl_dict_fs.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 1000);
+
+query I
+SELECT count(*) FROM (SELECT * FROM dct EXCEPT ALL SELECT * FROM read_parquet('openzl://__TEST_DIR__/openzl_dict_fs.zl'));
+----
+0
 
 # ---- writer parity: PARTITION_BY, FILE_SIZE_BYTES ----
 

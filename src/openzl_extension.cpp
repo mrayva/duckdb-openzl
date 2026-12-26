@@ -813,6 +813,9 @@ struct OpenzlCopyBindData : public FunctionData {
 	idx_t compress_threads = 1;
 	// Container version 3: a column frame covers row groups until it holds this many bytes (0 = the whole chunk).
 	idx_t column_frame_bytes = openzl_bridge::kDefaultColumnFrameBytes;
+	// Container version 3: the staged parquet's dictionary_size_limit (entries per column chunk; 0 = no dictionaries).
+	// Columns with dictionary pages compress with the serial graph (the parquet graph takes plain pages only).
+	idx_t dictionary_size_limit = 0;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto result = make_uniq<OpenzlCopyBindData>();
@@ -828,6 +831,7 @@ struct OpenzlCopyBindData : public FunctionData {
 		result->container_version = container_version;
 		result->compress_threads = compress_threads;
 		result->column_frame_bytes = column_frame_bytes;
+		result->dictionary_size_limit = dictionary_size_limit;
 		return std::move(result);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -840,7 +844,7 @@ struct OpenzlCopyBindData : public FunctionData {
 		       graph.parquet_chunk_bytes == other.graph.parquet_chunk_bytes &&
 		       graph.permissive == other.graph.permissive && fallback_to_generic == other.fallback_to_generic &&
 		       container_version == other.container_version && compress_threads == other.compress_threads &&
-		       column_frame_bytes == other.column_frame_bytes;
+		       column_frame_bytes == other.column_frame_bytes && dictionary_size_limit == other.dictionary_size_limit;
 	}
 };
 
@@ -880,9 +884,9 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 	auto result = make_uniq<OpenzlCopyBindData>();
 	result->parquet_copy_function = parquet_entry.function;
 
-	// Force the canonical form OpenZL's parquet graph requires (uncompressed,
-	// plain-encoded, no dictionary pages) regardless of what the user passed
-	// -- there is no other valid way to write this format.
+	// Stage uncompressed parquet regardless of what the user passed. Pages are plain-encoded (the form OpenZL's parquet
+	// graph requires), except that container version 3 lets low-cardinality columns keep dictionary pages -- see
+	// DICTIONARY_SIZE_LIMIT below.
 	CopyInfo parquet_info;
 	parquet_info.format = "parquet";
 	// Row-group size shapes how large a chunk can overshoot its target and how
@@ -914,11 +918,6 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 	}
 	parquet_info.file_path = input.info.file_path;
 	parquet_info.options["compression"] = {Value("uncompressed")};
-	parquet_info.options["dictionary_size_limit"] = {Value::BIGINT(0)};
-
-	CopyFunctionBindInput parquet_bind_input(parquet_info);
-	result->parquet_bind_data =
-	    result->parquet_copy_function.copy_to_bind(context, parquet_bind_input, names, sql_types);
 
 	auto trained_it = input.info.options.find("trained_compressor");
 	if (trained_it != input.info.options.end() && !trained_it->second.empty()) {
@@ -1006,6 +1005,50 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 		                      "be combined with PROFILE '%s'",
 		                      result->graph.profile);
 	}
+	// Dictionary pages (container version 3 without a trained compressor, where each column is its own frame): DuckDB
+	// decodes dictionary-encoded strings several times faster than plain ones and keeps them as dictionary vectors,
+	// while OpenZL's parquet graph compresses plain numbers far better than dictionary indices. A small entry limit
+	// gets both: code-like columns (exchanges, conditions, symbols within a row group) take dictionaries, while
+	// high-cardinality columns such as prices exceed it and stay plain. -1 (default) = automatic: one entry per 120
+	// rows of a row group (1024 at the default 122880 rows); 0 = no dictionaries.
+	{
+		Value v;
+		int64_t limit = -1;
+		if (context.TryGetCurrentSetting("openzl_dictionary_size_limit", v) && !v.IsNull()) {
+			limit = v.GetValue<int64_t>();
+		}
+		auto dsl_it = input.info.options.find("dictionary_size_limit");
+		if (dsl_it != input.info.options.end() && !dsl_it->second.empty()) {
+			limit = dsl_it->second[0].GetValue<int64_t>();
+		}
+		if (limit < -1) {
+			throw BinderException("DICTIONARY_SIZE_LIMIT must be >= -1 (-1 = automatic, 0 = no dictionaries)");
+		}
+		// The serial graph (for dictionary columns) needs frame format version 24 or later: automatic mode stays plain
+		// when an older version is pinned.
+		const bool old_format = result->graph.format_version != 0 && result->graph.format_version < 24;
+		if (limit == -1 && old_format) {
+			limit = 0;
+		}
+		if (limit == -1) {
+			int64_t row_group_rows = DEFAULT_ROW_GROUP_SIZE;
+			auto rgs_it = input.info.options.find("row_group_size");
+			if (rgs_it != input.info.options.end() && !rgs_it->second.empty()) {
+				row_group_rows = rgs_it->second[0].GetValue<int64_t>();
+			}
+			limit = std::max<int64_t>(1, row_group_rows / 120);
+		}
+		if (result->container_version != 3 || !result->trained_compressor_path.empty()) {
+			limit = 0;
+		}
+		result->dictionary_size_limit = static_cast<idx_t>(limit);
+	}
+	parquet_info.options["dictionary_size_limit"] = {
+	    Value::BIGINT(static_cast<int64_t>(result->dictionary_size_limit))};
+
+	CopyFunctionBindInput parquet_bind_input(parquet_info);
+	result->parquet_bind_data =
+	    result->parquet_copy_function.copy_to_bind(context, parquet_bind_input, names, sql_types);
 	return std::move(result);
 }
 
@@ -1053,8 +1096,15 @@ static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std:
 			// The columns compress in parallel (compress_threads at a time): a single chunk -- or the last one, with
 			// nothing left to overlap with -- doesn't wait on one core.
 			return openzl_bridge::CompressColumnsToBundle(
-			    split, bind_data.compress_threads,
-			    [&](const std::string &mini) { return CompressChunkWithFallback(bind_data, mini); });
+			    split, bind_data.compress_threads, [&](const std::string &mini, bool has_dictionary) {
+				    if (has_dictionary) {
+					    auto graph = bind_data.graph;
+					    graph.profile = "serial";
+					    return openzl_bridge::CompressParquetBytesToString(mini, "", bind_data.compression_level,
+					                                                       bind_data.max_compress_bytes, graph);
+				    }
+				    return CompressChunkWithFallback(bind_data, mini);
+			    });
 		}
 	}
 	return CompressChunkWithFallback(bind_data, canonical_bytes);
@@ -1515,6 +1565,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "until it holds this many bytes, so a query whose filter rules out row groups skips their "
 	    "frames. Default 1MiB; 0 = one frame per column per chunk.",
 	    LogicalType::BIGINT, Value::BIGINT(static_cast<int64_t>(openzl_bridge::kDefaultColumnFrameBytes)));
+	config.AddExtensionOption("openzl_dictionary_size_limit",
+	                          "COPY ... (FORMAT OPENZL), container version 3: low-cardinality columns keep parquet "
+	                          "dictionary pages up to this many entries (faster to read, often smaller). -1 (default) "
+	                          "= automatic (row group rows / 120); 0 = plain pages only, as in v0.1.0.",
+	                          LogicalType::BIGINT, Value::BIGINT(-1));
 	config.AddExtensionOption("openzl_cache_bytes",
 	                          "Keep the most recently decompressed archive chunks in memory across queries, up to "
 	                          "this many bytes (process-wide). 0 (default) = no cache: each query decompresses again.",

@@ -132,7 +132,7 @@ be literal/constant at bind time, so there's no clean way to reference a
 per-query BLOB value there the way a scalar function argument can.)
 
 `COPY ... FORMAT OPENZL` also takes `IN_MEMORY` (boolean, default `true`):
-the canonical parquet that parquet's own writer produces is staged in an
+the uncompressed parquet that parquet's own writer produces is staged in an
 in-memory buffer, so nothing but the final `.zl` archive ever touches disk.
 Only the current chunk is held (see
 [Large tables](#large-tables-automatic-chunking)), so it's bounded by the
@@ -672,6 +672,36 @@ With 2048-row row groups (2M rows), the size-based runs keep the archive as smal
 37.3MB) at the same write speed, where one frame per row group would be 27% larger and 17x slower to write. The archive
 layout is unchanged, so v0.1.0 reads these archives.
 
+**Dictionary pages for low-cardinality columns** (after v0.1.0; `openzl_dictionary_size_limit` /
+`DICTIONARY_SIZE_LIMIT`, default automatic). Full scans used to be slow not because of OpenZL -- a warm cache didn't
+help -- but because DuckDB decodes plain-encoded strings about 6x slower than dictionary-encoded ones, and keeps the
+latter as dictionary vectors that `GROUP BY`, filters and `hash()` process once per distinct value. OpenZL's parquet graph
+only takes plain pages, so with container version 3 each column now chooses: the staged parquet gets a small dictionary
+limit (one entry per 120 rows of a row group: 1024 at the default 122880 rows), so code-like columns (exchanges,
+conditions, symbols within a row group) take dictionary pages and compress with OpenZL's serial graph, while
+high-cardinality columns such as prices exceed the limit, stay plain and keep the parquet graph -- which compresses plain
+numbers about 2x better than dictionary indices, the reason for not simply turning dictionaries on. Same typed NBBO day,
+4 threads, best of 3:
+
+| Query | v0.1.0 | dictionary columns (default) | zstd parquet |
+|---|---|---|---|
+| all 30 columns hashed | 2.55s | **1.05s** | 0.95s |
+| `GROUP BY Exchange` | 0.159s | **0.030s** | 0.032s |
+| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` | 0.017s | **0.006s** | 0.008s |
+| `WHERE Symbol = 'AAPL'` | 0.011s | **0.007s** | 0.006s |
+| `WHERE Time BETWEEN ...` | 0.142s | **0.121s** | 0.152s |
+| `sum(Bid_Price)` | 0.045s | 0.046s | 0.020s |
+| size | 308.0MB | **304.0MB** | 394.7MB |
+
+A synthetic 6M-row TPC-H-style `lineitem` (random keys, prices and comments; low-cardinality flags, modes and discounts):
+full scan 0.46s -> 0.23s (zstd parquet 0.23s), 170.4MB -> 163.3MB, written faster (1.89s -> 1.48s). With small row groups
+the limit shrinks with them (17 entries for 2048-row groups): full scan 0.42s -> 0.23s, but +4% size there, from a
+dictionary page per tiny row group. `DICTIONARY_SIZE_LIMIT 0` (or the setting) writes plain pages only, as v0.1.0 did;
+an explicit number is the parquet writer's entry limit. Automatic mode stays plain for container versions 1 and 2, with a
+trained compressor, and when `FORMAT_VERSION` is pinned below 24 (the serial graph needs 24+). The archive layout is
+unchanged, so v0.1.0 reads these archives. `openzl://` writes of dictionary-encoded parquet now compress per column the
+same way (dictionary columns with the serial graph) instead of falling back to one generic frame.
+
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
@@ -695,8 +725,9 @@ fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chu
 builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
-frames of about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; full scans and
-writes are slower than zstd parquet; and no engine besides DuckDB-with-this-extension reads `.zl`.
+frames of about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes are about 2x
+slower than zstd parquet, and a single plain numeric column reads about 2x slower (`sum(Bid_Price)` above), with full scans
+within ~10%; and no engine besides DuckDB-with-this-extension reads `.zl`.
 
 ## Storing a DuckLake as OpenZL archives
 

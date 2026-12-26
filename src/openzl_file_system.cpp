@@ -487,11 +487,17 @@ void OpenzlFileHandle::Close() {
 				if (threads == 0) {
 					threads = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
 				}
-				compressed = openzl_bridge::CompressColumnsToBundle(split, threads, [&](const string &mini) {
-					return openzl_bridge::CompressParquetBytesToString(mini, string(), write_settings.compression_level,
-					                                                   write_settings.max_compress_bytes,
-					                                                   write_settings.graph);
-				});
+				compressed = openzl_bridge::CompressColumnsToBundle(
+				    split, threads, [&](const string &mini, bool has_dictionary) {
+					    // The parquet graph takes plain pages only: a column with dictionary pages compresses with
+					    // the serial graph instead of sending the whole file down the generic path.
+					    auto graph = write_settings.graph;
+					    if (has_dictionary) {
+						    graph.profile = "serial";
+					    }
+					    return openzl_bridge::CompressParquetBytesToString(
+					        mini, string(), write_settings.compression_level, write_settings.max_compress_bytes, graph);
+				    });
 				bundled = true;
 			} catch (const openzl_bridge::Error &) {
 				// fall through to a single frame

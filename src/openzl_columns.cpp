@@ -317,9 +317,11 @@ constexpr int16_t FILE_PATH = 1, FILE_OFFSET = 2, META_DATA = 3, OFFSET_INDEX_OF
                   COLUMN_INDEX_OFFSET = 6, COLUMN_INDEX_LENGTH = 7, CRYPTO = 8, ENCRYPTED_METADATA = 9;
 }
 namespace cmd { // ColumnMetaData
-constexpr int16_t TOTAL_UNCOMPRESSED_SIZE = 6, TOTAL_COMPRESSED_SIZE = 7, DATA_PAGE_OFFSET = 9, INDEX_PAGE_OFFSET = 10,
-                  DICTIONARY_PAGE_OFFSET = 11, BLOOM_FILTER_OFFSET = 14, BLOOM_FILTER_LENGTH = 15;
-}
+constexpr int16_t ENCODINGS = 2, TOTAL_UNCOMPRESSED_SIZE = 6, TOTAL_COMPRESSED_SIZE = 7, DATA_PAGE_OFFSET = 9,
+                  INDEX_PAGE_OFFSET = 10, DICTIONARY_PAGE_OFFSET = 11, BLOOM_FILTER_OFFSET = 14,
+                  BLOOM_FILTER_LENGTH = 15;
+constexpr int64_t ENCODING_PLAIN_DICTIONARY = 2, ENCODING_RLE_DICTIONARY = 8;
+} // namespace cmd
 
 const char kBundleMagic[8] = {'O', 'Z', 'L', 'C', 'O', 'L', 'S', '1'};
 constexpr uint64_t kBundleFixed = 8 + 4 * 8;
@@ -494,6 +496,7 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 			groups.type = CT_LIST;
 			groups.elem_type = CT_STRUCT;
 			int64_t run_rows = 0;
+			bool run_has_dictionary = false;
 			for (size_t r = run_begin; r < run_end; r++) {
 				TValue group = row_groups->elems[r];
 				auto cols = group.Field(rg::COLUMNS);
@@ -512,6 +515,15 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 
 					TValue chunk = leaf_chunks[leaf][r];
 					auto md = chunk.Field(cc::META_DATA);
+					if (auto dict = md->Field(cmd::DICTIONARY_PAGE_OFFSET)) {
+						run_has_dictionary |= dict->i > 0;
+					}
+					if (auto encodings = md->Field(cmd::ENCODINGS)) {
+						for (auto &e : encodings->elems) {
+							run_has_dictionary |=
+							    e.i == cmd::ENCODING_PLAIN_DICTIONARY || e.i == cmd::ENCODING_RLE_DICTIONARY;
+						}
+					}
 					for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
 						if (auto f = md->Field(id)) {
 							if (f->i > 0) {
@@ -573,6 +585,7 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 			mini.append(reinterpret_cast<const char *>(&len), 4);
 			mini += "PAR1";
 			split.minis.push_back(std::move(mini));
+			split.has_dictionary.push_back(run_has_dictionary);
 		}
 	}
 	// Everything not inside a column chunk is a raw piece.
@@ -801,13 +814,14 @@ void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, con
 }
 
 std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
-                                    const std::function<std::string(const std::string &)> &compress) {
+                                    const std::function<std::string(const std::string &, bool)> &compress) {
 	std::vector<std::string> frames(split.minis.size());
 	std::vector<size_t> sizes;
 	for (auto &mini : split.minis) {
 		sizes.push_back(mini.size());
 	}
-	ParallelFor(split.minis.size(), threads, sizes, [&](size_t c) { frames[c] = compress(split.minis[c]); });
+	ParallelFor(split.minis.size(), threads, sizes,
+	            [&](size_t c) { frames[c] = compress(split.minis[c], split.has_dictionary[c]); });
 	return BuildColumnBundle(split, frames);
 }
 

@@ -8,20 +8,26 @@ require openzl
 
 require parquet
 
-# Two archives: a multi-chunk COPY archive (container version 3, column frames per row group, nested columns) and a
-# single-chunk openzl:// archive.
+# Two archives: a multi-chunk COPY archive (container version 3, column frames per row group, nested columns, a
+# dictionary-encoded code column) and a single-chunk openzl:// archive with dictionary pages.
 statement ok
 CREATE TABLE fz AS SELECT range AS k, range % 97 AS v, md5(range::VARCHAR)[1:6] AS s, [range, range + 1] AS l,
-    {'x': range, 'y': [range % 5]} AS st FROM range(30000);
+    {'x': range, 'y': [range % 5]} AS st, ['buy', 'sell', 'cancel'][(range % 3)::BIGINT + 1] AS code FROM range(30000);
 
 statement ok
 COPY fz TO '__TEST_DIR__/fuzz_src.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 300000, ROW_GROUP_SIZE 4000, COLUMN_FRAME_BYTES 10000);
 
 statement ok
-COPY fz TO 'openzl://__TEST_DIR__/fuzz_fs_src.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 4000);
+COPY fz TO 'openzl://__TEST_DIR__/fuzz_fs_src.zl' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 100, ROW_GROUP_SIZE 4000);
 
 query I
 SELECT openzl_chunk_count('__TEST_DIR__/fuzz_src.zl') > 1;
+----
+true
+
+# Both archives hold dictionary pages (checked on the single-chunk one, whose parquet metadata openzl:// serves).
+query I
+SELECT count(*) > 0 FROM parquet_metadata('openzl://__TEST_DIR__/fuzz_fs_src.zl') WHERE dictionary_page_offset IS NOT NULL;
 ----
 true
 
@@ -50,7 +56,7 @@ statement ok
 COPY (SELECT mutated(content, {i}) AS content FROM src WHERE which = 'c') TO '__TEST_DIR__/fuzz_c.zl' (FORMAT blob);
 
 statement maybe
-SELECT count(*), sum(k), sum(len(l)), sum(st.x), max(s) FROM read_openzl('__TEST_DIR__/fuzz_c.zl');
+SELECT count(*), sum(k), sum(len(l)), sum(st.x), max(s), count(DISTINCT code) FROM read_openzl('__TEST_DIR__/fuzz_c.zl');
 ----
 <!REGEX>:.*INTERNAL.*
 
@@ -68,7 +74,7 @@ statement ok
 COPY (SELECT mutated(content, {i}) AS content FROM src WHERE which = 'f') TO '__TEST_DIR__/fuzz_f.zl' (FORMAT blob);
 
 statement maybe
-SELECT count(*), sum(k), sum(st.x) FROM read_parquet('openzl://__TEST_DIR__/fuzz_f.zl');
+SELECT count(*), sum(k), sum(st.x), max(code) FROM read_parquet('openzl://__TEST_DIR__/fuzz_f.zl');
 ----
 <!REGEX>:.*INTERNAL.*
 
