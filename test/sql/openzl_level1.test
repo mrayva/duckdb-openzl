@@ -1,0 +1,48 @@
+# name: test/sql/openzl_level1.test
+# description: compression level 1 (setting and COPY option)
+# group: [sql]
+
+# Level-1 compression crashes intermittently in OpenZL on the MinGW Windows build (a segfault deep in its graph
+# recursion on a compression thread; clean under AddressSanitizer and valgrind on Linux), so this file skips Windows
+# until that is understood.
+require notwindows
+
+require openzl
+
+require parquet
+
+statement ok
+CREATE TABLE lvl AS SELECT range AS a, md5(range::VARCHAR) AS b FROM range(200000);
+
+statement ok
+SET openzl_compression_level = 1;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_setting1.zl' (FORMAT OPENZL);
+
+statement ok
+RESET openzl_compression_level;
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit1.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 1);
+
+# The setting is the same knob as the option, byte for byte.
+query I
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_setting1.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit1.zl'));
+----
+true
+
+query II
+SELECT count(*), sum(a) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting1.zl');
+----
+200000	19999900000
+
+# Level 1 also writes the per-column container (version 3) and the version-2 layout.
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl1_v2.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 1, CONTAINER_VERSION 2);
+
+query I
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl1_v2.zl');
+----
+200000

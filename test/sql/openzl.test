@@ -484,34 +484,33 @@ CREATE TABLE lvl AS SELECT range AS a, md5(range::VARCHAR) AS b FROM range(20000
 statement ok
 COPY lvl TO '__TEST_DIR__/openzl_lvl_default.zl' (FORMAT OPENZL);
 
+# An explicit COMPRESSION_LEVEL wins over the setting, and 9 is the default, byte for byte. (Level 1 is tested in
+# openzl_level1.test, which skips Windows.)
 statement ok
-SET openzl_compression_level = 1;
+SET openzl_compression_level = 5;
 
-statement ok
-COPY lvl TO '__TEST_DIR__/openzl_lvl_setting1.zl' (FORMAT OPENZL);
-
-# An explicit COMPRESSION_LEVEL wins over the setting.
 statement ok
 COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit9.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 9);
+
+statement ok
+COPY lvl TO '__TEST_DIR__/openzl_lvl_setting5.zl' (FORMAT OPENZL);
 
 statement ok
 RESET openzl_compression_level;
 
 statement ok
-COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit1.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 1);
+COPY lvl TO '__TEST_DIR__/openzl_lvl_explicit5.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 5);
 
-# The setting is the same knob as the option: setting=1 == explicit 1, and
-# explicit 9 == default (9), byte for byte.
 query II
-SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_setting1.zl')) =
-       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit1.zl')),
+SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_setting5.zl')) =
+       (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit5.zl')),
        (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_explicit9.zl')) =
        (SELECT content FROM read_blob('__TEST_DIR__/openzl_lvl_default.zl'));
 ----
 true	true
 
 query I
-SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting1.zl');
+SELECT count(*) FROM read_openzl('__TEST_DIR__/openzl_lvl_setting5.zl');
 ----
 200000
 

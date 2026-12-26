@@ -377,6 +377,12 @@ Two build gotchas worth knowing if you touch this again:
 
 ## Known limitations
 
+- **Compression level 1 crashes intermittently on the MinGW Windows build** (a segfault deep in OpenZL's graph
+  recursion on a compression thread). It is not reproducible on Linux: clean under AddressSanitizer and valgrind, and
+  with a 512KB stack. 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help. CI skips
+  the level-1 tests on Windows (`test/sql/openzl_level1.test`); use the default level (9) there.
+- **OpenZL parquet graph overrun (patched).** A one-element heap overrun when a parquet segment holds only data pages
+  (meta/openzl#1447) is fixed by `patches/openzl-parquet-graph-tags-bound.patch`, applied like the patch below.
 - **Compression size ceiling (root-caused, patched, guard still conservative).**
   Unpatched OpenZL segfaulted on canonical parquet inputs past roughly 2GB.
   The cause is *not* a 32-bit size limit (an early guess): a gdb backtrace
