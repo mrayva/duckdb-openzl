@@ -6,6 +6,11 @@ Parquet files.
 
 This repository is based on https://github.com/duckdb/extension-template.
 
+> **Download:** prebuilt extensions for DuckDB v2.0.1 (linux_amd64, linux_arm64, osx_arm64, windows_amd64_mingw) are
+> attached to each [release](https://github.com/mrayva/duckdb-openzl/releases); the latest is
+> [v0.1.0](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.1.0). Start DuckDB with `-unsigned`, then
+> `LOAD '/path/to/openzl.v0.1.0-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
+
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
 > `main` stays on DuckDB 1.5.x (`v1.5.6`) and is maintenance-only: bug fixes and 1.5.x patch bumps, no new features.
 > API changes handled: `Identifier` for column and option names,
@@ -617,7 +622,7 @@ Smaller chunks are what let row-group statistics skip work and let scan threads 
 so `openzl_chunk_size_bytes` now defaults to 32MB (was 256MB): +0.75% size on that table. `SELECT
 openzl_decompressed_chunks()` returns the process-wide count of chunk decompressions, to see what a query really touched.
 
-**Container version 3: per-column reads** (the default since this release; `openzl_container_version` /
+**Container version 3: per-column reads** (the default since v0.1.0; `openzl_container_version` /
 `CONTAINER_VERSION 2` writes one frame per chunk instead, about 1% smaller). Each
 chunk is split into one single-column parquet file per column -- that column's chunks from every row group, byte for byte,
 behind a generated one-column footer -- and each is compressed separately, so a query decompresses only the columns it
@@ -643,7 +648,7 @@ of 4.6s. Nested columns split per top-level column: a struct, list or map keeps 
 0.28s. (DuckDB registers no prefetch range for some nested readers, so a nested column chunk under 1MB can also pull in
 its neighbour's frame through DuckDB's 1MB read-ahead.) Chunks written with `TRAINED_COMPRESSOR` are stored as one
 frame, as in version 2.
-Version 3 archives need this release or later to read. `openzl_decompressed_chunks()` counts one per column frame.
+Version 3 archives need v0.1.0 or later to read. `openzl_decompressed_chunks()` counts one per column frame.
 
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
@@ -653,13 +658,19 @@ staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; 
 The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet
 (`FILE_SIZE_BYTES` is approximate: files rotate on chunk boundaries, sized from the archive's compression ratio so far).
 
-**Compatibility.** This release reads archives written by earlier releases: the tests read fixtures written by the
-previous `duckdb-2.0` release (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by `main` (`6810e4859b`, DuckDB
-1.5.6), from `test/data/`. The other way round, earlier builds can't read container versions 2 and 3, and `main`'s older OpenZL
-reads frame format versions up to 27 while this one writes 28 by default: for an archive that `main` must read, write
-`(FORMAT OPENZL, CONTAINER_VERSION 1, FORMAT_VERSION 27)`; for the previous `duckdb-2.0` release (same OpenZL),
-`CONTAINER_VERSION 1`. Checked by hand against both releases: they read those archives, and reject newer containers
-with an error (a misleading "Corrupt OpenZL compressed frame", but no crash).
+**Compatibility.** v0.1.0 (the first tagged release) reads archives written by every earlier build: the tests read
+fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by
+`main` (`6810e4859b`, DuckDB 1.5.6), from `test/data/`. The other way round:
+
+| Written by v0.1.0 | untagged `duckdb-2.0` build (`49fdbe8fb1`) | `main` (DuckDB 1.5.x) |
+|---|---|---|
+| default (container version 3) | no | no |
+| `CONTAINER_VERSION 2` | no | no |
+| `CONTAINER_VERSION 1` | yes | no |
+| `CONTAINER_VERSION 1, FORMAT_VERSION 27` | yes | yes |
+
+(`main`'s older OpenZL reads frame format versions up to 27; this one writes 28 by default.) Checked by hand against both
+builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads for a
 whole chunk (all of its row groups), where parquet can skip single row groups and pages inside it; writes are slower than
@@ -694,7 +705,7 @@ as one chunk; with container version 2 a query that reads any of a file's data d
 default, for both `ducklake_pack.py` and Route B) decompresses only the columns a query reads, and smaller files let DuckLake prune *files* by their statistics. Measured on the NBBO day (19.6M rows, 4
 threads, Route A, stock DuckLake on DuckDB v2.0.1; frames decompressed in parentheses):
 
-| Query | zstd parquet | default files (540MB + 55MB), previous release | same, version 2 | same, version 3 | `target_file_size '16MB'` (32 files), version 2 | 32 files, version 3 |
+| Query | zstd parquet | default files (540MB + 55MB), untagged build `49fdbe8fb1` | same, version 2 | same, version 3 | `target_file_size '16MB'` (32 files), version 2 | 32 files, version 3 |
 |---|---|---|---|---|---|---|
 | `count(*)` | 0.03s | 0.02s | 0.03s (0) | 0.03s (0) | 0.03s (0) | 0.02s (0) |
 | `WHERE Symbol = 'AAPL'` | 0.04s | 3.2s | 3.1s (2) | 0.46s (4) | 0.16s (2) | **0.05s** (4) |
@@ -724,4 +735,5 @@ make
 ```
 
 Produces `./build/release/extension/openzl/openzl.duckdb_extension`, loadable
-via `LOAD '<path>';` in an `-unsigned`-launched DuckDB (it isn't signed).
+via `LOAD '<path>';` in an `-unsigned`-launched DuckDB (it isn't signed). Prebuilt binaries are on the
+[releases page](https://github.com/mrayva/duckdb-openzl/releases).
