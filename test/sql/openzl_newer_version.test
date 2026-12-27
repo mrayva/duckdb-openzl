@@ -1,0 +1,96 @@
+# name: test/sql/openzl_newer_version.test
+# description: archives from a newer build (newer container, column-bundle or OpenZL format version) fail with an
+# group: [sql]
+
+#              "upgrade the extension" error instead of a misleading corruption error
+
+require openzl
+
+require parquet
+
+statement ok
+CREATE TABLE nv AS SELECT range AS k, md5(range::VARCHAR) AS s FROM range(20000);
+
+# A multi-chunk container version 3 archive: "OZLCHNK3" at the start and in its last 8 bytes; chunk 0 is a column
+# bundle starting with "OZLCOLS1" right after the 8-byte container magic.
+statement ok
+COPY nv TO '__TEST_DIR__/nv_src.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 200000, ROW_GROUP_SIZE 4000);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/nv_src.zl') > 1;
+----
+true
+
+# A single-frame archive (2-arg openzl_compress): an OpenZL frame from its first byte.
+statement ok
+COPY nv TO '__TEST_DIR__/nv_plain.parquet' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+SELECT openzl_compress('__TEST_DIR__/nv_plain.parquet', '__TEST_DIR__/nv_plain_src.zl');
+
+statement ok
+CREATE TABLE blobs AS SELECT 'c' AS which, content FROM read_blob('__TEST_DIR__/nv_src.zl')
+    UNION ALL SELECT 'p', content FROM read_blob('__TEST_DIR__/nv_plain_src.zl');
+
+# The unmodified archives read.
+query II
+SELECT count(*), sum(k) FROM read_openzl('__TEST_DIR__/nv_src.zl');
+----
+20000	199990000
+
+query II
+SELECT count(*), sum(k) FROM read_openzl('__TEST_DIR__/nv_plain_src.zl');
+----
+20000	199990000
+
+query I
+SELECT content[1:8] = 'OZLCHNK3'::BLOB AND content[-8:] = 'OZLCHNK3'::BLOB AND content[9:16] = 'OZLCOLS1'::BLOB
+FROM blobs WHERE which = 'c';
+----
+true
+
+# Container version 4 (head and trailer magic).
+statement ok
+COPY (SELECT 'OZLCHNK4'::BLOB || content[9:-9] || 'OZLCHNK4'::BLOB FROM blobs WHERE which = 'c')
+TO '__TEST_DIR__/nv_container4.zl' (FORMAT blob);
+
+statement error
+SELECT count(*) FROM read_openzl('__TEST_DIR__/nv_container4.zl');
+----
+was written by a newer version of the openzl extension (container version 4; this build reads container versions 1-3)
+
+statement error
+SELECT openzl_chunk_count('__TEST_DIR__/nv_container4.zl');
+----
+newer version of the openzl extension
+
+# Column bundle version 2 in chunk 0.
+statement ok
+COPY (SELECT content[1:8] || 'OZLCOLS2'::BLOB || content[17:] FROM blobs WHERE which = 'c')
+TO '__TEST_DIR__/nv_bundle2.zl' (FORMAT blob);
+
+statement error
+SELECT sum(k) FROM read_openzl('__TEST_DIR__/nv_bundle2.zl');
+----
+was written by a newer version of the openzl extension (column bundle version 2; this build reads column bundle version 1)
+
+# An OpenZL frame 32 format versions newer than this build writes (the low byte of its little-endian magic + 32).
+statement ok
+COPY (SELECT unhex(printf('%02X', (('0x' || hex(content[1:1]))::INTEGER + 32) % 256)) || content[2:] FROM blobs
+    WHERE which = 'p')
+TO '__TEST_DIR__/nv_frame_newer.zl' (FORMAT blob);
+
+statement error
+SELECT count(*) FROM read_openzl('__TEST_DIR__/nv_frame_newer.zl');
+----
+was written by a newer version of the openzl extension (OpenZL format version
+
+# Real corruption still reports a decompression failure, not a version problem.
+statement ok
+COPY (SELECT content[1:4] || '\x00\x00\x00\x00'::BLOB || content[9:] FROM blobs WHERE which = 'p')
+TO '__TEST_DIR__/nv_frame_corrupt.zl' (FORMAT blob);
+
+statement error
+SELECT count(*) FROM read_openzl('__TEST_DIR__/nv_frame_corrupt.zl');
+----
+decompress failed

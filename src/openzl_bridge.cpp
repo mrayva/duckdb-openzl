@@ -50,6 +50,38 @@ uint64_t GetLE64(const char *p) {
 	return v;
 }
 
+// OpenZL frames start with this little-endian 32-bit magic plus their format version (OpenZL's wire_format.h).
+constexpr uint32_t kOpenzlMagicBase = 0xD7B1A5C0u;
+// How far past this build's newest OpenZL format version a magic still reads as "a newer version" (not garbage).
+constexpr uint32_t kNewerFormatWindow = 64;
+
+// Throws if `prefix` (the first bytes of an archive or frame) carries a magic this build doesn't know but a newer
+// build would write: a newer container or column-bundle layout, or a newer OpenZL format version. Older builds used to
+// report such archives as a "Corrupt OpenZL compressed frame". Returns normally otherwise.
+void ThrowIfNewer(const std::string &prefix, const std::string &label) {
+	auto newer = [&](const std::string &what, const std::string &supported) {
+		return Error("openzl_bridge: " + label + " was written by a newer version of the openzl extension (" + what +
+		             "; this build reads " + supported + "). Upgrade the extension to read it.");
+	};
+	if (prefix.size() >= 8 && prefix.compare(0, 7, "OZLCHNK") == 0 && !(prefix[7] >= '1' && prefix[7] <= '3')) {
+		throw newer(std::string("container version ") + prefix[7], "container versions 1-3");
+	}
+	if (prefix.size() >= 8 && prefix.compare(0, 7, "OZLCOLS") == 0 && prefix[7] != '1') {
+		throw newer(std::string("column bundle version ") + prefix[7], "column bundle version 1");
+	}
+	if (prefix.size() >= 4) {
+		uint32_t magic = 0;
+		for (int i = 0; i < 4; i++) {
+			magic |= static_cast<uint32_t>(static_cast<unsigned char>(prefix[i])) << (8 * i);
+		}
+		const uint32_t newest = kOpenzlMagicBase + ZL_MAX_FORMAT_VERSION;
+		if (magic > newest && magic <= newest + kNewerFormatWindow) {
+			throw newer("OpenZL format version " + std::to_string(magic - kOpenzlMagicBase),
+			            "OpenZL format versions up to " + std::to_string(ZL_MAX_FORMAT_VERSION));
+		}
+	}
+}
+
 } // namespace
 
 bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<ChunkRange> &out,
@@ -74,6 +106,7 @@ bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<Chun
 		version = 3;
 		magic = kContainerMagic3;
 	} else {
+		ThrowIfNewer(head, label);
 		return false;
 	}
 	const uint64_t entry = version == 1 ? 16 : 40;
@@ -178,6 +211,7 @@ std::string DecompressFrame(const std::string &frame, const std::string &label) 
 	try {
 		return DecompressSerialFrame(frame);
 	} catch (const std::exception &e) {
+		ThrowIfNewer(frame.substr(0, 8), label);
 		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
 	}
 }

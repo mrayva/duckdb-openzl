@@ -8,8 +8,8 @@ This repository is based on https://github.com/duckdb/extension-template.
 
 > **Download:** prebuilt extensions for DuckDB v2.0.1 (linux_amd64, linux_arm64, osx_arm64, windows_amd64_mingw) are
 > attached to each [release](https://github.com/mrayva/duckdb-openzl/releases); the latest is
-> [v0.1.0](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.1.0). Start DuckDB with `-unsigned`, then
-> `LOAD '/path/to/openzl.v0.1.0-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
+> [v0.2.0](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.2.0). Start DuckDB with `-unsigned`, then
+> `LOAD '/path/to/openzl.v0.2.0-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
 
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
 > `main` stays on DuckDB 1.5.x (`v1.5.6`) and is maintenance-only: bug fixes and 1.5.x patch bumps, no new features.
@@ -811,6 +811,12 @@ fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chu
 
 (`main`'s older OpenZL reads frame format versions up to 27; this one writes 28 by default.) Checked by hand against both
 builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
+
+v0.1.0 and v0.2.0 read each other's archives at every container version (checked with the v0.1.0 release binary,
+including dictionary and multi-frame columns). From after v0.2.0 on, an archive from a newer build -- a newer container
+or column-bundle layout, or an OpenZL format version newer than the linked OpenZL reads -- fails with "... was written
+by a newer version of the openzl extension (container version 4; this build reads container versions 1-3). Upgrade the
+extension to read it." instead of a corruption error (`test/sql/openzl_newer_version.test`).
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
 frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes match
