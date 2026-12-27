@@ -787,8 +787,10 @@ into an uninitialized buffer (no zero-fill first, after v0.2.0) took 5-10% off r
 groups don't help (slower and 23% larger). Compression level made no difference to read speed (levels 1,
 5 and 9 all about 0.035s). Where speed matters more than size, a higher `DICTIONARY_SIZE_LIMIT` gives
 numeric columns dictionary pages too: `Bid_Price` alone (archived as a one-column table) then sums in 0.016s with 4
-threads instead of 0.026s, level with zstd parquet's 0.015s, but takes 19.5MB instead of 10.4MB (zstd parquet: 16.6MB);
-with one thread the plain archive is the fastest of the three (0.040s, dictionary 0.045s, zstd parquet 0.057s). Pick
+threads instead of 0.026s, level with zstd parquet's 0.015s, but takes 19.5MB instead of 10.4MB (zstd parquet: 16.6MB).
+(With `SET threads = 1` the plain archive sums fastest of the three by the clock, 0.040s vs 0.045s and 0.057s, but
+only because its decompression runs on DuckDB's read-ahead I/O threads, which that setting doesn't limit: see the
+note under "Where it stands now".) Pick
 the limit above the column's distinct values per row group (4096 for the NBBO prices, which have about 1900 and up to
 2277 per 122880 rows, so 2048 would leave some row groups plain): on the whole day `sum(Bid_Price)` then takes 0.021s
 instead of 0.028s with 4 threads (zstd parquet 0.019s), and the archive grows 14%, 310.7MB to 353.2MB. A very high one (say 1000000) also dictionary-encodes unique columns such as sequence numbers, which only makes
@@ -855,6 +857,11 @@ of 15 for the numeric rows):
 | `GROUP BY Exchange` | 0.071s | 0.064s | **0.024s** | 0.026s |
 | `WHERE Time BETWEEN ...` (one hour) | **0.307s** | 0.539s | **0.122s** | 0.155s |
 | all 30 columns hashed | 3.01s | 3.06s | 0.81s | 0.78s |
+
+The 1-thread columns flatter the archive: it decompresses inside DuckDB's read-ahead I/O tasks, which run on DuckDB's
+I/O threads and aren't limited by `SET threads`, so a "1-thread" archive scan keeps about 3 cores busy where parquet
+uses one. Counting all CPU, `sum(Bid_Price)` costs 0.159s per query for the archive vs 0.068s for zstd parquet at
+`threads = 1` (0.328s vs 0.069s at 4 threads). Compare the 4-thread columns for wall time on a busy machine.
 
 Writes: 3.5s with 4 threads (zstd parquet 4.2s), about 2.3s with 12 (2.2s). A zstd parquet file written with
 `WRITE_PAGE_INDEX true` read no faster on any of these queries, page-selective ones included, so DuckDB's parquet reader
