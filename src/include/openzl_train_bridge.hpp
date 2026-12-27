@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "openzl_bridge.hpp" // kDefaultCompressionLevel
+
 namespace openzl_bridge {
 
 // Which search strategy OpenZL's clustering trainer uses to group columns.
@@ -74,7 +76,7 @@ struct TrainOptions {
 
 	// Applied to the base "parquet" compressor before training explores
 	// variations of it -- same knob CompressParquet() takes directly.
-	int compression_level = 9;
+	int compression_level = kDefaultCompressionLevel;
 
 	// OpenZL's training internals print progress bars/log lines (via a
 	// process-global logger, defaulting to INFO) meant for interactive CLI

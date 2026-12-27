@@ -26,7 +26,7 @@ namespace duckdb {
 // How a file opened for WRITING through openzl:// is compressed when it is closed (taken from the openzl_* settings
 // when the file is opened).
 struct OpenzlWriteSettings {
-	int compression_level = 9;
+	int compression_level = openzl_bridge::kDefaultCompressionLevel;
 	size_t max_compress_bytes = openzl_bridge::kDefaultMaxCompressBytes;
 	openzl_bridge::GraphOptions graph;
 	int container_version = openzl_bridge::kDefaultContainerVersion;

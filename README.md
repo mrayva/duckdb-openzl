@@ -111,7 +111,7 @@ compressor kept "outside the database") or, for `openzl_compress` only, as a
 `BLOB` (a compressor kept "inside the database" -- see below):
 
 ```sql
--- 2-arg: generic graph, compression level 9 (the default).
+-- 2-arg: generic graph, the default compression level (1; 9 compresses most).
 SELECT openzl_compress('staging.parquet', 'data.zl');
 -- 3-arg: compress with a compressor produced by openzl_train(), as a file path.
 SELECT openzl_compress('staging.parquet', 'data.zl', 'nbbo.compressor');
@@ -384,10 +384,11 @@ Two build gotchas worth knowing if you touch this again:
 
 ## Known limitations
 
-- **Windows (MinGW): use the default compression level, and don't train.** On the MinGW build, OpenZL crashes
-  intermittently at non-default compression levels (`COMPRESSION_LEVEL` / `openzl_compression_level` other than 9; seen
-  at 1 and 5) and in `openzl_train`: a segfault deep in its graph recursion on a compression thread. Default-level
-  compression and all reads work. None of it reproduces on Linux: clean under AddressSanitizer and valgrind, and with a
+- **Windows (MinGW): compression level 9 only, and don't train.** On the MinGW build, OpenZL segfaults compressing at
+  levels other than 9 (`COMPRESSION_LEVEL` / `openzl_compression_level`) and in `openzl_train`: a crash deep in its graph
+  recursion. At level 1 it crashes on the first compression, every time (rechecked on CI after v0.1.0, with the DOUBLE
+  workaround below in place). So the MinGW build keeps level 9 as its default where other platforms use level 1, and
+  its archives are 1-3% smaller but write about 3x the CPU. Level-9 compression and all reads work. None of it reproduces on Linux: clean under AddressSanitizer and valgrind, and with a
   512KB stack; 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help on Windows. CI
   runs those tests (`test/sql/openzl_training_levels.test`) everywhere except Windows.
 - **Windows (MinGW): FLOAT/DOUBLE columns compress with the serial graph.** On the MinGW build, OpenZL's parquet graph
@@ -575,16 +576,28 @@ COPY big TO 'big.zl' (FORMAT OPENZL);            -- uses the setting
 COPY big TO 'big.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 250000000);  -- per-COPY override
 SELECT openzl_chunk_count('big.zl');             -- 1 for a plain archive
 SET openzl_max_compress_bytes = 2000000000;      -- one-shot compress guard (default 500000000, upstream's limit; higher is unsupported)
-SET openzl_compression_level = 5;                -- default level (1-9, default 9) for any call that doesn't pass its own
+SET openzl_compression_level = 9;                -- default level (1-9, default 1) for any call that doesn't pass its own
 COPY big TO 'big.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 50000);  -- row groups of ~50000 rows
 ```
 
 `openzl_compression_level` is used by `openzl_compress`, `COPY ... FORMAT OPENZL`
 and `openzl_train` whenever the call doesn't give its own level (an explicit
-`COMPRESSION_LEVEL` / `compression_level` always wins). Higher is not
-necessarily smaller: on one synthetic table level 1 gave 51.9MB and level 9
-gave 57.4MB, so it's worth measuring on your data (not on the MinGW Windows build, which should keep the default level:
-see [Known limitations](#known-limitations)). `ROW_GROUP_SIZE` and
+`COMPRESSION_LEVEL` / `compression_level` always wins). The default is level 1 (after v0.1.0; v0.1.0 used 9):
+levels 7-9 spend about 3x the CPU of level 1 -- in OpenZL's zstd backend and its per-frame numeric selector -- for
+archives 1-2% smaller, and read at the same speed. `COMPRESSION_LEVEL 9` is the maximum-compression option. With 12
+threads (`COMPRESS_THREADS 8`):
+
+| Level | NBBO day: write | CPU | size | lineitem (6M rows): write | CPU | size |
+|---|---|---|---|---|---|---|
+| 1 (default) | **2.10s** | **19.2s** | 310.7MB | **0.82s** | **3.3s** | 195.4MB |
+| 6 | 2.53s | 32.9s | 309.3MB | 0.97s | 7.2s | 197.7MB |
+| 9 (maximum compression) | 3.72s | 61.6s | **306.6MB** | 1.50s | 12.2s | **191.2MB** |
+| zstd parquet | 1.90s | 19.3s | 394.7MB | 0.44s | 4.0s | 205.3MB |
+
+Levels 7 and 8 cost as much as 9. With the default 4 threads the NBBO day writes in 3.5s at level 1, 4.3s at level 9
+and 4.4s as zstd parquet. Higher is not always smaller per column (level 1 makes `Bid_Price` alone 39% larger, other
+columns make up for it), so it's worth measuring on your data (not on the MinGW Windows build, which defaults to and needs level 9: see
+[Known limitations](#known-limitations)). `ROW_GROUP_SIZE` and
 `ROW_GROUP_SIZE_BYTES` size the parquet row groups, which sets how
 far a chunk can overshoot `CHUNK_SIZE_BYTES` and how much the writer buffers.
 
@@ -758,8 +771,9 @@ same as zstd parquet (4.2s). Profiling showed two serial steps:
 
 Chunks now also rotate on the parquet writer's own byte count: DuckDB 2.0 writes row groups asynchronously, so the
 staging file lags behind what was written, and the archive's 40 chunks are now closer to `CHUNK_SIZE_BYTES` (33 before).
-With more threads the write is bound by OpenZL's compression (about 40s of CPU for the day): 4.0s with 12 threads
-and `COMPRESS_THREADS 8`, where zstd parquet takes 1.75s.
+With more threads the write was bound by OpenZL's compression at level 9 (about 60s of CPU for the day): 4.0s with
+12 threads and `COMPRESS_THREADS 8`, where zstd parquet takes 1.75s. The default is now level 1, which takes 2.1s there
+(see the level table under automatic chunking).
 
 **Compatibility.** v0.1.0 (the first tagged release) reads archives written by every earlier build: the tests read
 fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by
@@ -777,7 +791,7 @@ builds: older builds reject newer archives with an error (a misleading "Corrupt 
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
 frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes match
-zstd parquet with 4 threads but stop scaling past that (OpenZL's compression CPU: about 2.3x slower with 12); a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
+zstd parquet (at the default level 1: 3.5s vs 4.4s with 4 threads, 2.1s vs 1.9s with 12); a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
 `sum(Bid_Price)` above), unless numeric dictionaries are turned on at parquet's size; full scans match; and no engine
 besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
 where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,

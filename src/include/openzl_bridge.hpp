@@ -43,6 +43,17 @@ struct Error : std::runtime_error {
 // (measured; upstream documents up to ~10x). Every Compress* function takes an
 // explicit `max_input_bytes` so callers can override it per call.
 constexpr size_t kDefaultMaxCompressBytes = 500000000ULL;
+
+// Default OpenZL compression level (openzl_compression_level, COMPRESSION_LEVEL; 1-9). Level 1: on the typed NBBO day
+// and a synthetic lineitem table, levels 7-9 spent about 3x the CPU of level 1 for 1-2% smaller archives (most of it in
+// OpenZL's zstd backend and its per-frame numeric selector), with the same read speed. Level 9 is the
+// maximum-compression option. MinGW builds keep level 9: OpenZL segfaults compressing at other levels there (every
+// time at level 1, from the first compression; see Known limitations in the README).
+#if defined(__MINGW32__)
+constexpr int kDefaultCompressionLevel = 9;
+#else
+constexpr int kDefaultCompressionLevel = 1;
+#endif
 // Default chunk size for COPY ... FORMAT OPENZL: comfortably under the cap even
 // after a row group of overshoot. 32MB: small enough that a version-2 archive can skip most of a table by
 // row-group statistics and that scan threads decompress different chunks in parallel, for about +0.75% size
@@ -238,7 +249,8 @@ private:
 // Throws openzl_bridge::Error if the input exceeds a safe size (see
 // CompressParquet's .cpp for why) -- split the source into smaller chunks.
 void CompressParquet(const std::string &input_parquet_path, const std::string &output_zl_path,
-                     const std::string &trained_compressor_path = std::string(), int compression_level = 9,
+                     const std::string &trained_compressor_path = std::string(),
+                     int compression_level = kDefaultCompressionLevel,
                      size_t max_input_bytes = kDefaultMaxCompressBytes, const GraphOptions &graph = GraphOptions());
 
 // Same as CompressParquet(), except the trained compressor is passed as
@@ -248,7 +260,8 @@ void CompressParquet(const std::string &input_parquet_path, const std::string &o
 // must be non-empty (there's no generic-graph fallback here; call
 // CompressParquet() directly for that).
 void CompressParquetWithCompressorBytes(const std::string &input_parquet_path, const std::string &output_zl_path,
-                                        const std::string &compressor_bytes, int compression_level = 9,
+                                        const std::string &compressor_bytes,
+                                        int compression_level = kDefaultCompressionLevel,
                                         size_t max_input_bytes = kDefaultMaxCompressBytes,
                                         const GraphOptions &graph = GraphOptions());
 
@@ -261,7 +274,8 @@ void CompressParquetWithCompressorBytes(const std::string &input_parquet_path, c
 // concerns are independent, and there's currently no call site that needs an
 // in-memory *and* trained-as-bytes combination at once.
 void CompressParquetBytes(const std::string &canonical_parquet_bytes, const std::string &output_zl_path,
-                          const std::string &trained_compressor_path = std::string(), int compression_level = 9,
+                          const std::string &trained_compressor_path = std::string(),
+                          int compression_level = kDefaultCompressionLevel,
                           size_t max_input_bytes = kDefaultMaxCompressBytes,
                           const GraphOptions &graph = GraphOptions());
 
@@ -269,7 +283,8 @@ void CompressParquetBytes(const std::string &canonical_parquet_bytes, const std:
 // instead of writing it -- for ChunkedArchiveWriter, which appends frames.
 std::string CompressParquetBytesToString(const std::string &canonical_parquet_bytes,
                                          const std::string &trained_compressor_path = std::string(),
-                                         int compression_level = 9, size_t max_input_bytes = kDefaultMaxCompressBytes,
+                                         int compression_level = kDefaultCompressionLevel,
+                                         size_t max_input_bytes = kDefaultMaxCompressBytes,
                                          const GraphOptions &graph = GraphOptions());
 
 } // namespace openzl_bridge

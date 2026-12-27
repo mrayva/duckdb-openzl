@@ -55,7 +55,7 @@ static size_t OpenzlMaxCompressBytes(ClientContext &context) {
 	return OpenzlSizeSetting(context, "openzl_max_compress_bytes", openzl_bridge::kDefaultMaxCompressBytes);
 }
 
-// openzl_compression_level (1-9, default 9): used wherever a call doesn't pass
+// openzl_compression_level (1-9, default openzl_bridge::kDefaultCompressionLevel): used wherever a call doesn't pass
 // an explicit level (openzl_compress's short forms, COPY without
 // COMPRESSION_LEVEL, openzl_train without compression_level).
 static int OpenzlDefaultCompressionLevel(ClientContext &context) {
@@ -63,7 +63,7 @@ static int OpenzlDefaultCompressionLevel(ClientContext &context) {
 	if (context.TryGetCurrentSetting("openzl_compression_level", v) && !v.IsNull()) {
 		return static_cast<int>(v.GetValue<int64_t>());
 	}
-	return 9;
+	return openzl_bridge::kDefaultCompressionLevel;
 }
 
 // openzl_format_version / openzl_profile / openzl_parquet_chunk_bytes: the
@@ -787,7 +787,7 @@ struct OpenzlCopyBindData : public FunctionData {
 	unique_ptr<FunctionData> parquet_bind_data;
 	// '' = use the generic "parquet" graph (default).
 	string trained_compressor_path;
-	int compression_level = 9; // set from openzl_compression_level at bind time
+	int compression_level = openzl_bridge::kDefaultCompressionLevel; // set from openzl_compression_level at bind time
 	// If true (the default), parquet's own writer stages into an in-memory
 	// buffer (OpenzlBufferFileSystem) instead of a real temp file on disk, so
 	// no intermediate file ever exists -- see OpenzlStartChunk/OpenzlEndChunk.
@@ -1542,16 +1542,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "(memory guard: compression peaks at ~4x the input in RAM). Default 500000000 (OpenZL's "
 	                          "documented per-payload limit; raising it is unsupported upstream).",
 	                          LogicalType::UBIGINT, Value::UBIGINT(openzl_bridge::kDefaultMaxCompressBytes));
-	config.AddExtensionOption("openzl_compression_level",
-	                          "Default OpenZL compression level (1-9, default 9) for openzl_compress, COPY ... (FORMAT "
-	                          "OPENZL) and openzl_train when the call doesn't pass its own level.",
-	                          LogicalType::BIGINT, Value::BIGINT(9),
-	                          [](ClientContext &context, SetScope scope, Value &parameter) {
-		                          auto level = parameter.GetValue<int64_t>();
-		                          if (level < 1 || level > 9) {
-			                          throw InvalidInputException("openzl_compression_level must be between 1 and 9");
-		                          }
-	                          });
+	config.AddExtensionOption(
+	    "openzl_compression_level",
+	    "Default OpenZL compression level (1-9; default 1, 9 compresses most) for openzl_compress, COPY "
+	    "... (FORMAT OPENZL) and openzl_train when the call doesn't pass its own level.",
+	    LogicalType::BIGINT, Value::BIGINT(openzl_bridge::kDefaultCompressionLevel),
+	    [](ClientContext &context, SetScope scope, Value &parameter) {
+		    auto level = parameter.GetValue<int64_t>();
+		    if (level < 1 || level > 9) {
+			    throw InvalidInputException("openzl_compression_level must be between 1 and 9");
+		    }
+	    });
 	config.AddExtensionOption("openzl_format_version",
 	                          "OpenZL frame format version to write (8..27); 0 (default) = the newest this build "
 	                          "supports. Pin it to make archives readable by an older OpenZL.",
