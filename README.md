@@ -643,24 +643,31 @@ archive fetches only the container's head, trailer and index (three small range 
 - The column frames one row-group read needs are fetched in parallel, by a pool of up to 64 threads started on the
   first remote read. Each frame comes with the same column's next frames in that chunk (up to 8MiB), kept compressed
   until a read needs them.
+- When a scan starts reading a column in one chunk, that column's frames in the next chunk are fetched in the background
+  (one request, up to 8MiB; at most 32MiB waiting per archive), so they are there when the scan gets to that chunk.
+  Reads that touch more than 8 columns skip this: they already fetch many frames at once and are bound by bandwidth.
 
 Measured against a local range server answering each request after 20ms (about an S3 first-byte latency), cold, 4
-threads, the NBBO day (level 1, 310MB vs 395MB zstd parquet):
+threads, the NBBO day (level 1, 310MB vs 395MB zstd parquet). The v0.2.0 and older columns were measured on a
+single-process Python server, which itself became the bottleneck under the archive's many small requests (1.6s of
+server CPU in a 1.3s full scan); the others on a multi-process one, which serves parquet as fast as before:
 
-| Query | zstd parquet | v0.2.0 | before v0.2.0 (1549ad0893) | now | requests (now / parquet) |
-|---|---|---|---|---|---|
-| `count(*)` | 0.07s | 0.12s | 3.46s | **0.06s** | 3 / 3 |
-| `WHERE Symbol = 'AAPL'` | 0.12s | 0.16s | 3.58s | **0.10s** | 14 / 7 |
-| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` | 0.12s | 0.20s | 3.66s | **0.15s** | 22 / 23 |
-| `sum(Bid_Price)` | 0.30s | 0.56s | 4.58s | **0.31s** | 86 / 163 |
-| `GROUP BY Exchange` | 0.30s | 0.54s | 4.31s | **0.30s** | 83 / 163 |
-| `WHERE Time BETWEEN ...` (most chunks) | 0.36s | 0.62s | 4.69s | **0.41s** | 90 / 179 |
-| all 30 columns hashed | 0.93s | 2.1s | 14.9s | **1.37s** | 1271 / 322 |
+| Query | zstd parquet | before v0.2.0 (1549ad0893) | v0.2.0 | after v0.2.0, single-process server | now | requests (now / parquet) |
+|---|---|---|---|---|---|---|
+| `count(*)` | 0.07s | 3.46s | 0.12s | 0.06s | **0.06s** | 3 / 3 |
+| `WHERE Symbol = 'AAPL'` | 0.12s | 3.58s | 0.16s | 0.10s | **0.10s** | 16 / 7 |
+| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` | 0.12s | 3.66s | 0.20s | 0.15s | 0.15s | 27 / 23 |
+| `sum(Bid_Price)` | 0.29s | 4.58s | 0.56s | 0.31s | **0.27s** | 98 / 163 |
+| `GROUP BY Exchange` | 0.29s | 4.31s | 0.54s | 0.30s | **0.26s** | 92 / 163 |
+| `WHERE Time BETWEEN ...` (most chunks) | 0.35s | 4.69s | 0.62s | 0.41s | 0.36s | 101 / 179 |
+| all 30 columns hashed | 0.91s | 14.9s | 2.1s | 1.37s | 1.07s | 1275 / 322 |
 
-Every query but the full scan now runs within 1.25x of parquet's time or faster, with fewer requests than parquet for
-the scans, and the archive fetches 20% fewer bytes (314MB vs 392MB for the full scan). The full scan still takes 1.5x
-as long: a thread fetches a chunk's frames, then decompresses them, while parquet's reader overlaps the next row group's
-fetch with decoding. With no added latency the full scan takes 1.1s vs 0.84s, the selective lookups 0.024-0.030s vs
+Every query now runs within 1.25x of parquet's time or faster, with fewer requests than parquet for the column scans,
+and the archive fetches 20% fewer bytes (314MB vs 392MB for the full scan). The next-chunk prefetch took 7-14% off the
+narrow scans (`sum(Bid_Price)` 0.31s -> 0.27s, `GROUP BY` 0.30s -> 0.26s, `WHERE Time` 0.39s -> 0.36s) and cost up to
+12% more bytes; it left the lookups and the full scan unchanged. The full scan still takes about 1.15x as long: it is
+bound by bandwidth, fetching 1275 requests' worth of column frames where parquet fetches 322 larger row-group
+ranges. With no added latency (single-process server, before the prefetch) the full scan took 1.1s vs 0.84s, the selective lookups 0.024-0.030s vs
 0.014-0.027s, and `sum(Bid_Price)`, `GROUP BY Exchange` and `WHERE Time` match or beat parquet.
 
 **Container version 2** (`CONTAINER_VERSION 2`; `CONTAINER_VERSION 1` writes the earliest layout) keeps each chunk's
@@ -866,7 +873,7 @@ frames of up to about 1MiB (whole row groups); writes match zstd parquet (at the
 threads, about 2.3s vs 2.2s with 12); scanning a single plain numeric column is up to 1.6x slower with 4 threads (1.2x with
 1; see faster numeric column reads above), unless `DICTIONARY_SIZE_LIMIT 2048` turns on dictionaries for the price columns
 too (archive 13% larger: 351.2MB); full scans match; remote reads
-match parquet's at 20ms per request except full scans (1.5x; see Remote reads); and no engine
+match or beat parquet's at 20ms per request except full scans (about 1.15x; see Remote reads); and no engine
 besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
 where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,
 and DuckDB 2.0 uses only row counts, not column statistics, for a multi-file scan (plain parquet split into files scans
