@@ -625,6 +625,29 @@ Pass-through options: `hive_partitioning`, `filename`, `union_by_name`, `file_ro
 `binary_as_string`. For a chunked archive, `filename` names the chunk (`<archive>#chunk=N`). Reading one chunk of a remote
 archive fetches only the container's head, trailer and index (three small range reads) plus that chunk's bytes.
 
+**Remote reads** (after v0.1.0). An archive's index is read once per query, not once per chunk; its chunk footers come
+in one request; chunks open in parallel; and the column frames one row-group read needs are fetched in parallel (by a
+pool of up to 64 threads, started on first remote read). Measured against a local range server answering each request
+after 20ms (about an S3 first-byte latency), cold, 4 threads, the NBBO day (level 1, 310MB vs 395MB zstd parquet):
+
+| Query | zstd parquet | before (1549ad0893) | now | requests (now / parquet) |
+|---|---|---|---|---|
+| `count(*)` | 0.07s | 3.46s | **0.12s** | 5 / 3 |
+| `WHERE Symbol = 'AAPL'` | 0.12s | 3.58s | **0.16s** | 9 / 7 |
+| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` | 0.12s | 3.66s | **0.20s** | 17 / 23 |
+| `sum(Bid_Price)` | 0.30s | 4.58s | **0.56s** | 205 / 163 |
+| `GROUP BY Exchange` | 0.30s | 4.31s | **0.54s** | 85 / 163 |
+| `WHERE Time BETWEEN ...` (most chunks) | 0.36s | 4.69s | **0.62s** | 224 / 179 |
+| all 30 columns hashed | 0.93s | 14.9s | **2.1s** | 2091 / 322 |
+
+Remote queries now take 1.3-2.3x as long as zstd parquet's while fetching 20% fewer bytes (313MB vs 392MB for the full
+scan). The gap left is round trips: parquet fetches a row group's columns in one request, while an archive stores each
+column's frames apart and fetches them one request per frame (in parallel), and a column's next frame waits for the
+row-group read that needs it. With no added latency every query but the full scan is within 1.3x of parquet's (and
+`count(*)`, the filtered scans and `GROUP BY Exchange` are faster); the full scan takes 1.7s vs 0.9s, while the
+single-process Python test server spends 2.6s of CPU answering its 2091 requests vs 0.4s for parquet's 322. On storage
+billed per request, a full scan costs about 6.5x parquet's GETs.
+
 **Container version 2** (`CONTAINER_VERSION 2`; `CONTAINER_VERSION 1` writes the earliest layout) keeps each chunk's
 parquet footer uncompressed in the archive and hands its size to DuckDB's parquet reader.
 DuckDB then plans from the metadata -- schema, row counts, row-group statistics -- without decompressing anything, and
@@ -792,7 +815,8 @@ builds: older builds reject newer archives with an error (a misleading "Corrupt 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
 frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes match
 zstd parquet (at the default level 1: 3.5s vs 4.4s with 4 threads, 2.1s vs 1.9s with 12); a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
-`sum(Bid_Price)` above), unless numeric dictionaries are turned on at parquet's size; full scans match; and no engine
+`sum(Bid_Price)` above), unless numeric dictionaries are turned on at parquet's size; full scans match; remote reads
+take 1.3-2.3x as long as parquet's at 20ms per request (see Remote reads); and no engine
 besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
 where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,
 and DuckDB 2.0 uses only row counts, not column statistics, for a multi-file scan (plain parquet split into files scans

@@ -52,6 +52,9 @@ struct OpenzlChunkData {
 	string footer;
 	string label;
 	std::shared_ptr<const string> data;
+	// The archive is on remote storage (s3://, https://, ...): each read is a round trip, so the bundle probe reads
+	// ahead and one read's missing column frames are fetched in parallel.
+	bool remote = false;
 
 	// Container version 3: the chunk may be a column bundle (openzl_columns.hpp). Probed on the first data read;
 	// then each column decompresses on its own, the first time a read touches it.
@@ -64,6 +67,10 @@ struct OpenzlChunkData {
 	// True if this chunk is a column bundle (probing it on first call).
 	bool IsBundle();
 	void ReadBundle(char *out, uint64_t n, uint64_t location);
+	// Fetches and decompresses column (mini) `column` of the bundle if no other read has; returns it.
+	std::shared_ptr<const string> LoadColumn(size_t column);
+	// Decompresses `frame` as column `column` and keeps it (the caller holds that column's lock).
+	std::shared_ptr<const string> StoreColumn(size_t column, const string &frame);
 	// Decompressed bytes this chunk holds (whole chunk or columns), for the cross-query cache.
 	uint64_t CachedBytes();
 };

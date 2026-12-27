@@ -6,6 +6,10 @@
 #include <fstream>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -99,6 +103,92 @@ std::unordered_map<string, ArchiveCacheEntry> &ArchiveCache() {
 	static std::unordered_map<string, ArchiveCacheEntry> cache;
 	return cache;
 }
+
+// One parsed container index per archive (keyed by path, size and mtime), shared by Glob() and every chunk open:
+// opening the N chunks of a chunked archive then reads its index once instead of N times, which on remote storage
+// is N x 3 round trips. The chunk footers of a version-2/3 archive sit together near its end, so they are read in
+// one request too when they are dense enough (footers.size() == ranges.size() then; empty if not prefetched).
+struct ArchiveIndex {
+	int64_t size = -1;
+	int64_t mtime = -1;
+	bool chunked = false;
+	std::vector<openzl_bridge::ChunkRange> ranges;
+	std::vector<string> footers;
+};
+constexpr uint64_t kFooterPrefetchMaxSpan = 32ULL << 20;
+constexpr size_t kArchiveIndexCacheEntries = 256;
+std::mutex &ArchiveIndexMutex() {
+	static std::mutex m;
+	return m;
+}
+std::unordered_map<string, std::shared_ptr<const ArchiveIndex>> &ArchiveIndexCache() {
+	static std::unordered_map<string, std::shared_ptr<const ArchiveIndex>> cache;
+	return cache;
+}
+
+// Reads (or returns the cached) index of `archive`, open as `src`. No lock is held during the reads.
+std::shared_ptr<const ArchiveIndex> GetArchiveIndex(const string &archive, FileHandle &src, int64_t size,
+                                                    int64_t mtime) {
+	{
+		std::lock_guard<std::mutex> lock(ArchiveIndexMutex());
+		auto it = ArchiveIndexCache().find(archive);
+		if (it != ArchiveIndexCache().end() && it->second->size == size && it->second->mtime == mtime) {
+			return it->second;
+		}
+	}
+	auto read = [&](uint64_t offset, uint64_t length) {
+		string buf(length, '\0');
+		if (length) {
+			src.Read(&buf[0], length, offset);
+		}
+		return buf;
+	};
+	auto index = std::make_shared<ArchiveIndex>();
+	index->size = size;
+	index->mtime = mtime;
+	try {
+		index->chunked = openzl_bridge::ReadContainerIndex(static_cast<uint64_t>(size), read, index->ranges, archive);
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("OpenzlFileSystem: %s", e.what());
+	}
+	if (index->chunked && index->ranges.size() > 1) {
+		uint64_t lo = UINT64_MAX, hi = 0, total = 0;
+		bool all = true;
+		for (auto &r : index->ranges) {
+			if (!r.footer_length) {
+				all = false;
+				break;
+			}
+			lo = std::min(lo, r.footer_offset);
+			hi = std::max(hi, r.footer_offset + r.footer_length);
+			total += r.footer_length;
+		}
+		if (all && hi > lo && hi <= static_cast<uint64_t>(size) && hi - lo <= kFooterPrefetchMaxSpan &&
+		    total * 2 >= hi - lo) {
+			const string span = read(lo, hi - lo);
+			for (auto &r : index->ranges) {
+				index->footers.push_back(span.substr(r.footer_offset - lo, r.footer_length));
+			}
+		}
+	}
+	std::lock_guard<std::mutex> lock(ArchiveIndexMutex());
+	auto &cache = ArchiveIndexCache();
+	if (cache.size() >= kArchiveIndexCacheEntries) {
+		cache.clear();
+	}
+	cache[archive] = index;
+	return index;
+}
+
+// The source archive opened for reading. Column frames of one chunk are fetched concurrently (see ReadBundle), so
+// ask for a handle that allows that -- as the parquet reader does for its own scans.
+unique_ptr<FileHandle> OpenSource(FileSystem &parent, const string &archive, optional_ptr<FileOpener> opener) {
+	auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
+	if (FileSystem::IsRemoteFile(archive)) {
+		flags |= FileFlags::FILE_FLAGS_DIRECT_IO;
+	}
+	return parent.OpenFile(archive, flags, opener);
+}
 } // namespace
 
 uint64_t OpenzlDecompressedChunks() {
@@ -147,6 +237,106 @@ uint64_t OpenzlChunkData::Size() {
 	return Data().size();
 }
 
+namespace {
+// Remote bundle probe (see IsBundle): bytes read from the start of a chunk beyond its parquet footer, which the
+// bundle header carries as a raw piece. Covers the header tables of ~2000 column segments; a larger header takes one
+// more read.
+constexpr uint64_t kRemoteProbeSlackBytes = 64ULL << 10;
+// Remote: threads fetching (and decompressing) the column frames of reads that touch several at once (see
+// ReadBundle), shared by every scan. On a range server with 20ms per request a full scan of the NBBO day (2090 frames,
+// 4 DuckDB threads) took 2.3s with 32 and 2.1s with 64 (7.7s fetching one frame at a time); idle threads cost nothing
+// but address space, and each keeps an OpenZL decompression context once used.
+constexpr size_t kRemoteFetchThreads = 64;
+
+// Persistent threads for remote frame fetches: spawning threads for every read cost ~0.4s over a 2090-frame scan.
+// Started on first use and never stopped (the threads sleep when idle; the pool outlives static destruction on purpose,
+// so a late read can't find it gone).
+class FetchPool {
+public:
+	static FetchPool &Get() {
+		static FetchPool *pool = new FetchPool(kRemoteFetchThreads - 1);
+		return *pool;
+	}
+	// Runs work(i) for i in [0, n): the calling thread takes part, the pool's threads take the rest. Rethrows the
+	// first exception once every item has finished.
+	void Run(size_t n, const std::function<void(size_t)> &work) {
+		struct Batch {
+			std::mutex lock;
+			std::condition_variable done;
+			size_t pending;
+			std::exception_ptr error;
+		};
+		auto batch = std::make_shared<Batch>();
+		batch->pending = n;
+		auto run_one = [batch, &work](size_t i) {
+			std::exception_ptr error;
+			try {
+				work(i);
+			} catch (...) {
+				error = std::current_exception();
+			}
+			std::lock_guard<std::mutex> guard(batch->lock);
+			if (error && !batch->error) {
+				batch->error = error;
+			}
+			if (--batch->pending == 0) {
+				batch->done.notify_all();
+			}
+		};
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			for (size_t i = 1; i < n; i++) {
+				queue.emplace_back([run_one, i]() { run_one(i); });
+			}
+		}
+		wake.notify_all();
+		if (n > 0) {
+			run_one(0);
+		}
+		// Help with queued items (ours or another batch's) rather than only waiting.
+		while (true) {
+			std::function<void()> task;
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				if (queue.empty()) {
+					break;
+				}
+				task = std::move(queue.front());
+				queue.pop_front();
+			}
+			task();
+		}
+		std::unique_lock<std::mutex> guard(batch->lock);
+		batch->done.wait(guard, [&]() { return batch->pending == 0; });
+		if (batch->error) {
+			std::rethrow_exception(batch->error);
+		}
+	}
+
+private:
+	explicit FetchPool(size_t threads) {
+		for (size_t t = 0; t < threads; t++) {
+			std::thread([this]() { Worker(); }).detach();
+		}
+	}
+	void Worker() {
+		while (true) {
+			std::function<void()> task;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				wake.wait(guard, [&]() { return !queue.empty(); });
+				task = std::move(queue.front());
+				queue.pop_front();
+			}
+			task();
+		}
+	}
+	std::mutex lock;
+	std::condition_variable wake;
+	std::deque<std::function<void()>> queue;
+};
+} // namespace
+
 struct OpenzlChunkData::Bundle {
 	openzl_bridge::BundleIndex index;
 	struct Span {
@@ -169,9 +359,11 @@ bool OpenzlChunkData::IsBundle() {
 	if (data || !src || frame_length < 8) {
 		return false; // already decompressed whole (or nothing to probe)
 	}
-	string magic(8, '\0');
-	src->Read(&magic[0], 8, frame_offset);
-	if (!openzl_bridge::IsColumnBundle(magic)) {
+	// Remote: one read covers the magic and (usually) the whole header with its raw pieces, instead of three round
+	// trips.
+	string head(remote ? std::min<uint64_t>(frame_length, footer.size() + kRemoteProbeSlackBytes) : 8, '\0');
+	src->Read(&head[0], head.size(), frame_offset);
+	if (!openzl_bridge::IsColumnBundle(head.substr(0, 8))) {
 		return false;
 	}
 	auto b = std::make_shared<Bundle>();
@@ -179,6 +371,9 @@ bool OpenzlChunkData::IsBundle() {
 		b->index = openzl_bridge::ReadBundleIndex(
 		    frame_length,
 		    [&](uint64_t off, uint64_t len) {
+			    if (off + len <= head.size()) {
+				    return head.substr(off, len);
+			    }
 			    string out(len, '\0');
 			    if (len) {
 				    src->Read(&out[0], len, frame_offset + off);
@@ -210,14 +405,73 @@ bool OpenzlChunkData::IsBundle() {
 	return true;
 }
 
+std::shared_ptr<const string> OpenzlChunkData::StoreColumn(size_t column_index, const string &frame) {
+	auto &b = *bundle;
+	std::shared_ptr<const string> column;
+	try {
+		column = std::make_shared<const string>(openzl_bridge::DecompressFrame(frame, label));
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("OpenzlFileSystem: %s", e.what());
+	}
+	if (column->size() != b.index.columns[column_index].mini_size) {
+		throw IOException("OpenzlFileSystem: %s: a column decompressed to the wrong size", label);
+	}
+	g_decompressed_chunks++;
+	b.columns[column_index] = column;
+	b.cached_bytes += column->size();
+	return column;
+}
+
+std::shared_ptr<const string> OpenzlChunkData::LoadColumn(size_t column_index) {
+	auto &b = *bundle;
+	std::lock_guard<std::mutex> column_guard(*b.column_locks[column_index]);
+	if (b.columns[column_index]) {
+		return b.columns[column_index];
+	}
+	auto &col = b.index.columns[column_index];
+	string frame(col.frame_length, '\0');
+	if (col.frame_length) {
+		// No chunk lock: src is opened for parallel access (OpenSource) and a bundle never releases it.
+		src->Read(&frame[0], col.frame_length, frame_offset + col.frame_offset);
+	}
+	return StoreColumn(column_index, frame);
+}
+
 void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
 	auto &b = *bundle;
-	auto it = std::upper_bound(b.spans.begin(), b.spans.end(), location,
-	                           [](uint64_t loc, const Bundle::Span &sp) { return loc < sp.start; });
-	if (it == b.spans.begin()) {
+	auto first = std::upper_bound(b.spans.begin(), b.spans.end(), location,
+	                              [](uint64_t loc, const Bundle::Span &sp) { return loc < sp.start; });
+	if (first == b.spans.begin()) {
 		throw IOException("OpenzlFileSystem: %s: read outside the column bundle", label);
 	}
-	--it;
+	--first;
+	if (remote) {
+		// The parquet reader prefetches a row group's projected columns with one read; on remote storage fetch the
+		// column frames it touches in parallel, not one round trip after another.
+		std::vector<size_t> touched;
+		for (auto it = first; it != b.spans.end() && it->start < location + n; ++it) {
+			if (!it->raw) {
+				touched.push_back(b.index.segments[it->item].column);
+			}
+		}
+		std::sort(touched.begin(), touched.end());
+		touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+		if (touched.size() > 1) {
+			// One task per missing frame; each locks only its own column, so a concurrent read of the next row group
+			// waits for a frame in flight instead of fetching it again.
+			std::vector<size_t> missing;
+			for (auto c : touched) {
+				std::lock_guard<std::mutex> column_guard(*b.column_locks[c]);
+				if (!b.columns[c]) {
+					missing.push_back(c);
+				}
+			}
+			if (missing.size() > 1) {
+				FetchPool::Get().Run(missing.size(), [&](size_t i) { LoadColumn(missing[i]); });
+			}
+		}
+	}
+	auto it = first;
 	while (n > 0) {
 		if (it == b.spans.end() || location < it->start || location >= it->start + it->length) {
 			throw IOException("OpenzlFileSystem: %s: read outside the column bundle", label);
@@ -228,32 +482,7 @@ void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
 			memcpy(out, b.index.raw[it->item].bytes.data() + within, take);
 		} else {
 			auto &seg = b.index.segments[it->item];
-			std::shared_ptr<const string> column;
-			{
-				std::lock_guard<std::mutex> column_guard(*b.column_locks[seg.column]);
-				column = b.columns[seg.column];
-				if (!column) {
-					auto &col = b.index.columns[seg.column];
-					string frame(col.frame_length, '\0');
-					{
-						std::lock_guard<std::mutex> guard(lock); // src is shared
-						if (col.frame_length) {
-							src->Read(&frame[0], col.frame_length, frame_offset + col.frame_offset);
-						}
-					}
-					try {
-						column = std::make_shared<const string>(openzl_bridge::DecompressFrame(frame, label));
-					} catch (const openzl_bridge::Error &e) {
-						throw IOException("OpenzlFileSystem: %s", e.what());
-					}
-					if (column->size() != col.mini_size) {
-						throw IOException("OpenzlFileSystem: %s: a column decompressed to the wrong size", label);
-					}
-					g_decompressed_chunks++;
-					b.columns[seg.column] = column;
-					b.cached_bytes += column->size();
-				}
-			}
+			auto column = LoadColumn(seg.column);
 			memcpy(out, column->data() + seg.mini_offset + within, take);
 		}
 		out += take;
@@ -385,7 +614,7 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 	}
 	unique_ptr<FileHandle> src;
 	try {
-		src = parent.OpenFile(archive_path, FileFlags::FILE_FLAGS_READ, opener);
+		src = OpenSource(parent, archive_path, opener);
 	} catch (std::exception &e) {
 		ErrorData err(e);
 		throw IOException("OpenzlFileSystem: openzl_bridge: input file not found: %s (%s)", archive_path,
@@ -394,61 +623,74 @@ unique_ptr<FileHandle> OpenzlFileSystem::OpenFile(const string &path, FileOpenFl
 	const auto size = static_cast<int64_t>(src->GetFileSize());
 	const auto mtime = parent.GetLastModifiedTime(*src).value;
 
-	std::lock_guard<std::mutex> lock(ArchiveCacheMutex());
-	auto &entry = ArchiveCache()[real_path];
-	std::shared_ptr<OpenzlChunkData> data = entry.chunk.lock();
-	if (!data || entry.size != size || entry.mtime != mtime) {
-		auto read = [&](uint64_t offset, uint64_t length) {
-			string buf(length, '\0');
-			if (length) {
-				src->Read(&buf[0], length, offset);
-			}
-			return buf;
-		};
-		data = std::make_shared<OpenzlChunkData>();
-		try {
-			std::vector<openzl_bridge::ChunkRange> ranges;
-			const bool chunked =
-			    openzl_bridge::ReadContainerIndex(static_cast<uint64_t>(size), read, ranges, archive_path);
-			data->label = archive_path;
-			if (chunked && !is_chunk && ranges.size() == 1) {
-				is_chunk = true; // a single-chunk (version 2) container reads as a plain file
-				chunk = 0;
-			}
-			if (is_chunk) {
-				if (!chunked) {
-					throw openzl_bridge::Error("openzl_bridge: not a chunked archive: " + archive_path);
-				}
-				if (chunk >= ranges.size()) {
-					throw openzl_bridge::Error("openzl_bridge: chunk " + std::to_string(chunk) +
-					                           " out of range (archive has " + std::to_string(ranges.size()) +
-					                           ") : " + archive_path);
-				}
-				auto &r = ranges[chunk];
-				data->frame_offset = r.offset;
-				data->frame_length = r.length;
-				data->raw_size = r.raw_size;
-				if (r.footer_length) {
-					data->footer = read(r.footer_offset, r.footer_length);
-				}
-				if (ranges.size() > 1) {
-					data->label = "chunk " + std::to_string(chunk) + " of " + archive_path;
-				}
-			} else {
-				if (chunked) {
-					throw openzl_bridge::Error(
-					    "openzl_bridge: " + archive_path + " is a chunked archive (" + std::to_string(ranges.size()) +
-					    " independent parquet chunks), which can't be a single parquet file. Read it with "
-					    "read_openzl(), or write it out with COPY (SELECT * FROM read_openzl('...')) TO "
-					    "'out.parquet'.");
-				}
-				data->frame_offset = 0;
-				data->frame_length = static_cast<uint64_t>(size);
-			}
-		} catch (const openzl_bridge::Error &e) {
-			throw IOException("OpenzlFileSystem: %s", e.what());
+	// Reuse the chunk's shared state if another handle has it. No lock is held while reading below: on remote
+	// storage every read is a round trip, and DuckDB opens the chunks of an archive from several threads at once.
+	auto cached = [&]() -> std::shared_ptr<OpenzlChunkData> {
+		auto it = ArchiveCache().find(real_path);
+		if (it == ArchiveCache().end() || it->second.size != size || it->second.mtime != mtime) {
+			return nullptr;
 		}
-		data->src = std::move(src);
+		return it->second.chunk.lock();
+	};
+	{
+		std::lock_guard<std::mutex> lock(ArchiveCacheMutex());
+		if (auto data = cached()) {
+			return make_uniq<OpenzlFileHandle>(*this, path, flags, std::move(data));
+		}
+	}
+	auto index = GetArchiveIndex(archive_path, *src, size, mtime);
+	auto data = std::make_shared<OpenzlChunkData>();
+	data->remote = FileSystem::IsRemoteFile(archive_path);
+	try {
+		const auto &ranges = index->ranges;
+		const bool chunked = index->chunked;
+		data->label = archive_path;
+		if (chunked && !is_chunk && ranges.size() == 1) {
+			is_chunk = true; // a single-chunk (version 2) container reads as a plain file
+			chunk = 0;
+		}
+		if (is_chunk) {
+			if (!chunked) {
+				throw openzl_bridge::Error("openzl_bridge: not a chunked archive: " + archive_path);
+			}
+			if (chunk >= ranges.size()) {
+				throw openzl_bridge::Error("openzl_bridge: chunk " + std::to_string(chunk) +
+				                           " out of range (archive has " + std::to_string(ranges.size()) +
+				                           ") : " + archive_path);
+			}
+			auto &r = ranges[chunk];
+			data->frame_offset = r.offset;
+			data->frame_length = r.length;
+			data->raw_size = r.raw_size;
+			if (!index->footers.empty()) {
+				data->footer = index->footers[chunk];
+			} else if (r.footer_length) {
+				data->footer.assign(r.footer_length, '\0');
+				src->Read(&data->footer[0], r.footer_length, r.footer_offset);
+			}
+			if (ranges.size() > 1) {
+				data->label = "chunk " + std::to_string(chunk) + " of " + archive_path;
+			}
+		} else {
+			if (chunked) {
+				throw openzl_bridge::Error(
+				    "openzl_bridge: " + archive_path + " is a chunked archive (" + std::to_string(ranges.size()) +
+				    " independent parquet chunks), which can't be a single parquet file. Read it with "
+				    "read_openzl(), or write it out with COPY (SELECT * FROM read_openzl('...')) TO "
+				    "'out.parquet'.");
+			}
+			data->frame_offset = 0;
+			data->frame_length = static_cast<uint64_t>(size);
+		}
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("OpenzlFileSystem: %s", e.what());
+	}
+	data->src = std::move(src);
+	std::lock_guard<std::mutex> lock(ArchiveCacheMutex());
+	if (auto other = cached()) {
+		data = std::move(other); // another thread opened the same chunk meanwhile: share its state
+	} else {
+		auto &entry = ArchiveCache()[real_path];
 		entry.chunk = data;
 		entry.size = size;
 		entry.mtime = mtime;
@@ -728,19 +970,12 @@ vector<OpenFileInfo> OpenzlFileSystem::Glob(const string &path, FileOpener *open
 		std::vector<openzl_bridge::ChunkRange> ranges;
 		bool chunked = false;
 		if (parent.FileExists(archive, opener)) {
-			auto src = parent.OpenFile(archive, FileFlags::FILE_FLAGS_READ, opener);
-			auto read = [&](uint64_t offset, uint64_t length) {
-				string buf(length, '\0');
-				if (length) {
-					src->Read(&buf[0], length, offset);
-				}
-				return buf;
-			};
-			try {
-				chunked = openzl_bridge::ReadContainerIndex(src->GetFileSize(), read, ranges, archive);
-			} catch (const openzl_bridge::Error &e) {
-				throw IOException("OpenzlFileSystem: %s", e.what());
-			}
+			auto src = OpenSource(parent, archive, opener);
+			// Cached for the chunk opens that follow (see GetArchiveIndex).
+			auto index = GetArchiveIndex(archive, *src, static_cast<int64_t>(src->GetFileSize()),
+			                             parent.GetLastModifiedTime(*src).value);
+			chunked = index->chunked;
+			ranges = index->ranges;
 		}
 		// Tell the parquet reader each version-2 chunk's footer size: it then reads exactly the stored footer
 		// instead of prefetching a guessed tail (up to 256KB) that would reach into the compressed data.
