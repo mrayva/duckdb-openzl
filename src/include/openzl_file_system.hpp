@@ -40,10 +40,13 @@ struct OpenzlWriteSettings {
 // open on it (DuckDB opens one per scan thread). Decompressed lazily: a container-version-2 chunk carries its
 // parquet footer, so DuckDB can read the metadata -- and skip the chunk entirely when its statistics rule it
 // out -- without paying for decompression.
+struct OpenzlArchiveHeads; // remote chunk-header prefetch shared by an archive's chunks (openzl_file_system.cpp)
+
 struct OpenzlChunkData {
 	std::mutex lock;
 	// Kept open until the chunk is decompressed (then released).
-	unique_ptr<FileHandle> src;
+	// (shared: a remote archive's header prefetch keeps fetching through it; see OpenzlArchiveHeads)
+	std::shared_ptr<FileHandle> src;
 	uint64_t frame_offset = 0;
 	uint64_t frame_length = 0;
 	// Decompressed size; 0 if unknown before decompression (container version 1 / single frame).
@@ -55,6 +58,9 @@ struct OpenzlChunkData {
 	// The archive is on remote storage (s3://, https://, ...): each read is a round trip, so the bundle probe reads
 	// ahead and one read's missing column frames are fetched in parallel.
 	bool remote = false;
+	// Remote chunks of a multi-chunk archive: the archive's shared header prefetch, and this chunk's index in it.
+	std::shared_ptr<OpenzlArchiveHeads> heads;
+	size_t chunk_index = 0;
 
 	// Container version 3: the chunk may be a column bundle (openzl_columns.hpp). Probed on the first data read;
 	// then each column decompresses on its own, the first time a read touches it.

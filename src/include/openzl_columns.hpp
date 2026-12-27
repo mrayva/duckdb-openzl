@@ -80,6 +80,12 @@ struct BundleIndex {
 BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,
                             const std::string &label);
 
+// For each column (mini) of a bundle, the parquet leaf its first column chunk belongs to, read from the chunk's stored
+// parquet footer (`footer`: FileMetaData, its 4-byte length and "PAR1"). A top-level field's minis are consecutive and
+// all start at the field's first leaf, so equal neighbours are runs of one field, laid out back to back -- what a
+// reader can fetch ahead together. Empty if the footer doesn't describe the bundle's column chunks.
+std::vector<uint64_t> BundleColumnLeaves(const BundleIndex &index, const std::string &footer);
+
 // Runs work(i) for i in [0, n) on up to `threads` threads (the caller's included), larger `sizes` first; rethrows the
 // first exception. Helper threads get a 16MB stack, like the COPY compression pool: OpenZL's graph compression nests
 // deeply.

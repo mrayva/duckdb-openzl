@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #if defined(__MINGW32__) || defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
 #define OPENZL_COLUMNS_PTHREAD 1
@@ -680,6 +681,63 @@ std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::s
 		out += frame;
 	}
 	return out;
+}
+
+std::vector<uint64_t> BundleColumnLeaves(const BundleIndex &index, const std::string &footer) {
+	const size_t n = footer.size();
+	if (n < 8 || footer.compare(n - 4, 4, "PAR1") != 0) {
+		return {};
+	}
+	uint32_t meta_len = 0;
+	memcpy(&meta_len, footer.data() + n - 8, 4); // little-endian hosts only, like the rest of the bridge
+	if (meta_len == 0 || meta_len > n - 8) {
+		return {};
+	}
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(footer.data()) + (n - 8 - meta_len), meta_len);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return {};
+	}
+	auto row_groups = meta.Field(fmd::ROW_GROUPS);
+	if (!row_groups || row_groups->type != CT_LIST) {
+		return {};
+	}
+	// Each column chunk's start (as SplitParquetColumns computes it) -> its leaf index.
+	std::unordered_map<uint64_t, uint64_t> leaf_at;
+	for (auto &group : row_groups->elems) {
+		auto cols = group.Field(rg::COLUMNS);
+		if (!cols) {
+			return {};
+		}
+		for (size_t c = 0; c < cols->elems.size(); c++) {
+			auto md = cols->elems[c].Field(cc::META_DATA);
+			auto dpo = md ? md->Field(cmd::DATA_PAGE_OFFSET) : nullptr;
+			if (!dpo) {
+				return {};
+			}
+			auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+			const int64_t start = (dio && dio->i > 0 && dio->i < dpo->i) ? dio->i : dpo->i;
+			leaf_at[static_cast<uint64_t>(start)] = c;
+		}
+	}
+	std::vector<uint64_t> first_start(index.columns.size(), UINT64_MAX);
+	for (auto &seg : index.segments) {
+		if (seg.column >= first_start.size()) {
+			return {};
+		}
+		first_start[seg.column] = std::min(first_start[seg.column], seg.logical_start);
+	}
+	std::vector<uint64_t> leaves(index.columns.size());
+	for (size_t m = 0; m < leaves.size(); m++) {
+		auto it = leaf_at.find(first_start[m]);
+		if (it == leaf_at.end()) {
+			return {};
+		}
+		leaves[m] = it->second;
+	}
+	return leaves;
 }
 
 bool IsColumnBundle(const std::string &prefix) {
