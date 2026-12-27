@@ -846,14 +846,15 @@ so `openzl://` paths work there. Two routes, both measured on a 30M-row BBO slic
 - **Route B -- DuckLake writes into archives directly**: `ATTACH 'ducklake:...' (DATA_PATH 'openzl://<dir>/')`. The
   `openzl://` filesystem is writable: a file opened for writing is buffered and OpenZL-compressed when it is closed
   (temp file + rename), and directories, `MoveFile` and `RemoveFile` are supported, so merge, expire and cleanup all work
-  and merged output stays OpenZL. 255MB on the slice. It needs DuckLake to write *canonical* parquet (uncompressed, no
-  dictionary pages), and stock DuckLake has no dictionary option:
-  `patches/ducklake-parquet-dictionary-size-limit.patch` adds `parquet_dictionary_size_limit` (against DuckLake `main`,
-  bbf5b67). Then `CALL lk.set_option('parquet_compression', 'uncompressed')`,
-  `CALL lk.set_option('parquet_dictionary_size_limit', 0)` and `SET openzl_max_compress_bytes` above the file size
-  (DuckLake files run up to ~540MB). Small files that are not canonical parquet (DuckLake's delete files, up to 64MB) fall
-  back to the generic graph instead of failing; a larger non-canonical file is an error. With `SET openzl_profile =
-  'serial'` any bytes are accepted (unpatched DuckLake works, but compresses much worse than zstd: 475MB on the slice).
+  and merged output stays OpenZL. 255MB on the slice. Set `CALL lk.set_option('parquet_compression', 'uncompressed')` and
+  `SET openzl_max_compress_bytes` above the file size (DuckLake files run up to ~540MB). Stock DuckLake works since
+  dictionary pages are compressed per column (after v0.1.0): on 4M NBBO rows its files came to 71.8MB (zstd parquet
+  80.2MB). Smaller still with a small dictionary limit, which stock DuckLake can't set:
+  `patches/ducklake-parquet-dictionary-size-limit.patch` adds `parquet_dictionary_size_limit` (proposed as
+  duckdb/ducklake#2149); `CALL lk.set_option('parquet_dictionary_size_limit', 1024)` made the same files 63.2MB and
+  faster to write (`0`, no dictionaries, is 65.5MB but makes full scans 3x slower). Small files that are not canonical
+  parquet (DuckLake's delete files, up to 64MB) fall back to the generic graph instead of failing; a larger non-canonical
+  file is an error.
 
 **Keep DuckLake files small, and use container version 3.** DuckLake addresses whole data files, so Route A packs each file
 as one chunk; with container version 2 a query that reads any of a file's data decompresses all of it, and only metadata
@@ -871,9 +872,8 @@ threads, Route A, stock DuckLake on DuckDB v2.0.1; frames decompressed in parent
 | size | 572MB | 307MB | 308MB | 298MB | 299MB | 300MB |
 
 So keep the default container version, and set `CALL lk.set_option('target_file_size', '16MB')` (or similar) on a DuckLake
-you'll pack. Repacking the 32 files took 17s with `--workers 4`. Stock DuckLake on DuckDB 2.0 accepts
-`set_option('parquet_dictionary_size_limit', 0)` but ignores it (its files still have dictionary pages), so Route B still
-needs the patched DuckLake.
+you'll pack. Repacking the 32 files took 17s with `--workers 4`. Stock DuckLake rejects
+`set_option('parquet_dictionary_size_limit', ...)` (`Unsupported option`); only the patched DuckLake can set it.
 
 Every reader of such a DuckLake needs this extension loaded, and DuckLake itself only supports Parquet officially
 (duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer.
