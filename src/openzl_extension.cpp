@@ -893,6 +893,41 @@ struct OpenzlCopyLocalState : public LocalFunctionData {
 	unique_ptr<LocalFunctionData> parquet_local_state;
 };
 
+// Parquet writer options COPY ... FORMAT OPENZL passes through to the staging parquet writer. The others don't apply:
+// the archive always stages uncompressed V1 pages, and it drops page indexes and bloom filters when it builds the
+// container.
+static constexpr const char *kOpenzlForwardedParquetOptions[] = {"row_group_size", "row_group_size_bytes", "field_ids",
+                                                                 "kv_metadata", "timestamp_is_adjusted_to_utc"};
+
+// Lists the options COPY ... FORMAT OPENZL accepts, so the binder rejects anything else (typos included) with
+// suggestions instead of ignoring it.
+static void OpenzlCopyOptions(ClientContext &context, CopyOptionsInput &input) {
+	auto &options = input.options;
+	const auto w = CopyOptionMode::WRITE_ONLY;
+	options["compression_level"] = CopyOption(LogicalType::BIGINT, w);
+	options["trained_compressor"] = CopyOption(LogicalType::VARCHAR, w);
+	options["in_memory"] = CopyOption(LogicalType::BOOLEAN, w);
+	options["chunk_size_bytes"] = CopyOption(LogicalType::BIGINT, w);
+	options["compress_threads"] = CopyOption(LogicalType::BIGINT, w);
+	options["format_version"] = CopyOption(LogicalType::BIGINT, w);
+	options["profile"] = CopyOption(LogicalType::VARCHAR, w);
+	options["permissive"] = CopyOption(LogicalType::BOOLEAN, w);
+	options["container_version"] = CopyOption(LogicalType::BIGINT, w);
+	options["column_frame_bytes"] = CopyOption(LogicalType::BIGINT, w);
+	options["fallback_to_generic"] = CopyOption(LogicalType::BOOLEAN, w);
+	options["parquet_chunk_size_bytes"] = CopyOption(LogicalType::BIGINT, w);
+	options["dictionary_size_limit"] = CopyOption(LogicalType::BIGINT, w);
+	// Listed so the bind can explain that OpenZL replaces the parquet codec.
+	options["compression"] = CopyOption(LogicalType::ANY, w);
+	options["codec"] = CopyOption(LogicalType::ANY, w);
+	// Passed through to the parquet writer; take the parquet writer's types.
+	options["row_group_size"] = CopyOption(LogicalType::UBIGINT, w);
+	options["row_group_size_bytes"] = CopyOption(LogicalType::ANY, w);
+	options["field_ids"] = CopyOption(LogicalType::ANY, w);
+	options["kv_metadata"] = CopyOption(LogicalType::ANY, w);
+	options["timestamp_is_adjusted_to_utc"] = CopyOption(LogicalType::ANY, w);
+}
+
 static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunctionBindInput &input,
                                                const vector<Identifier> &names, const vector<LogicalType> &sql_types) {
 	auto &parquet_entry =
@@ -906,13 +941,21 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 	// DICTIONARY_SIZE_LIMIT below.
 	CopyInfo parquet_info;
 	parquet_info.format = "parquet";
-	// Row-group size shapes how large a chunk can overshoot its target and how
-	// much the parquet writer buffers; pass the user's choice straight through.
-	// FIELD_IDS keeps the parquet column ids (DuckLake identifies columns by them when repacking its data files).
-	for (const char *opt : {"row_group_size", "row_group_size_bytes", "field_ids"}) {
+	// The binder only lets through the options OpenzlCopyOptions lists. Of those, the parquet writer options pass
+	// straight through: row-group size shapes how large a chunk can overshoot its target and how much the parquet
+	// writer buffers, and FIELD_IDS keeps the parquet column ids (DuckLake identifies columns by them when repacking
+	// its data files).
+	for (const char *opt : kOpenzlForwardedParquetOptions) {
 		auto rg_it = input.info.options.find(opt);
 		if (rg_it != input.info.options.end() && !rg_it->second.empty()) {
 			parquet_info.options[opt] = rg_it->second;
+		}
+	}
+	for (const char *opt : {"compression", "codec"}) {
+		if (input.info.options.find(opt) != input.info.options.end()) {
+			throw BinderException("COPY ... FORMAT OPENZL compresses with OpenZL; it takes no %s option (set "
+			                      "COMPRESSION_LEVEL instead, or use FORMAT PARQUET for a parquet codec)",
+			                      StringUtil::Upper(opt));
 		}
 	}
 	{
@@ -1471,6 +1514,7 @@ static void OpenzlCopyFinalize(ClientContext &context, FunctionData &bind_data_p
 static CopyFunction GetOpenzlCopyFunction() {
 	CopyFunction function("openzl");
 	function.copy_to_bind = OpenzlCopyBind;
+	function.copy_options = OpenzlCopyOptions;
 	function.copy_to_initialize_global = OpenzlCopyInitGlobal;
 	function.execution_mode = OpenzlCopyExecutionMode;
 	function.prepare_batch = OpenzlCopyPrepareBatch;

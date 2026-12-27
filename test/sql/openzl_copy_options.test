@@ -1,0 +1,72 @@
+# name: test/sql/openzl_copy_options.test
+# description: COPY ... FORMAT OPENZL rejects unknown options and passes the supported parquet writer options through
+# group: [sql]
+
+require openzl
+
+require parquet
+
+statement ok
+CREATE TABLE co AS SELECT range AS k, TIMESTAMP '2024-01-01' + to_seconds(range) AS t FROM range(5000);
+
+# A typo is an error with suggestions, not silently ignored
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, COMPRESION_LEVEL 3);
+----
+Unrecognized option "compresion_level" for OPENZL
+
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, NO_SUCH_OPTION 42);
+----
+Unrecognized option "no_such_option" for OPENZL
+
+# Parquet options the archive can't honour are rejected too
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, WRITE_PAGE_INDEX true);
+----
+Unrecognized option "write_page_index" for OPENZL
+
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, PARQUET_VERSION 'V2');
+----
+Unrecognized option "parquet_version" for OPENZL
+
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, COMPRESSION 'zstd');
+----
+it takes no COMPRESSION option
+
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, CODEC 'snappy');
+----
+it takes no CODEC option
+
+statement error
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 'abc');
+----
+expected an argument of type BIGINT
+
+# Supported options, including the parquet pass-throughs
+statement ok
+COPY co TO '{TEST_DIR}/co.zl' (FORMAT OPENZL, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 1000, CHUNK_SIZE_BYTES 0,
+    COMPRESS_THREADS 2, KV_METADATA {owner: 'tests'}, TIMESTAMP_IS_ADJUSTED_TO_UTC false, FIELD_IDS 'auto');
+
+query II
+SELECT count(*), sum(k) FROM read_openzl('{TEST_DIR}/co.zl');
+----
+5000	12497500
+
+query II
+SELECT decode(key), decode(value) FROM parquet_kv_metadata('openzl://{TEST_DIR}/co.zl') WHERE decode(key) = 'owner';
+----
+owner	tests
+
+query I
+SELECT logical_type LIKE '%isAdjustedToUTC=0%' FROM parquet_schema('openzl://{TEST_DIR}/co.zl') WHERE name = 't';
+----
+true
+
+query I
+SELECT count(DISTINCT field_id) FROM parquet_schema('openzl://{TEST_DIR}/co.zl') WHERE field_id IS NOT NULL;
+----
+2

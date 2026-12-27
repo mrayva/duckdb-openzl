@@ -424,6 +424,17 @@ Two build gotchas worth knowing if you touch this again:
   500MB (raising it is opt-in), and chunking (next section) keeps every
   compress call inside it for tables of any size.
 
+## COPY options
+
+`COPY ... (FORMAT OPENZL)` takes the options in this README (`COMPRESSION_LEVEL`, `CHUNK_SIZE_BYTES`, `COMPRESS_THREADS`,
+`TRAINED_COMPRESSOR`, `IN_MEMORY`, `CONTAINER_VERSION`, `COLUMN_FRAME_BYTES`, `DICTIONARY_SIZE_LIMIT`, `FORMAT_VERSION`,
+`PROFILE`, `PERMISSIVE`, `PARQUET_CHUNK_SIZE_BYTES`, `FALLBACK_TO_GENERIC`), DuckDB's generic COPY options
+(`PARTITION_BY`, `FILE_SIZE_BYTES`, `OVERWRITE`, ...) and these parquet writer options, passed through unchanged:
+`ROW_GROUP_SIZE`, `ROW_GROUP_SIZE_BYTES`, `FIELD_IDS`, `KV_METADATA`, `TIMESTAMP_IS_ADJUSTED_TO_UTC`. Anything else is an
+error with suggestions, as with `FORMAT PARQUET`. That includes `COMPRESSION` / `CODEC` (OpenZL replaces the codec), and
+`WRITE_PAGE_INDEX`, `WRITE_BLOOM_FILTER` and `PARQUET_VERSION`, which an archive can't honour: it stages uncompressed V1
+pages and drops page indexes and bloom filters. v0.2.0 and earlier silently ignored unknown options.
+
 ## Graph and format options
 
 Three knobs shape which OpenZL graph compresses the parquet bytes and how the
@@ -876,7 +887,7 @@ you'll pack. Repacking the 32 files took 17s with `--workers 4`. Stock DuckLake 
 `set_option('parquet_dictionary_size_limit', ...)` (`Unsupported option`); only the patched DuckLake can set it.
 
 Every reader of such a DuckLake needs this extension loaded, and DuckLake itself only supports Parquet officially
-(duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer.
+(duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer (see [COPY options](#copy-options)).
 
 ## Deliberately not yet implemented
 
