@@ -786,10 +786,12 @@ parquet. With one thread that costs about 20%; from 4 threads on, decompression 
 into an uninitialized buffer (no zero-fill first, after v0.2.0) took 5-10% off reads with 4-8 threads. Smaller row
 groups don't help (slower and 23% larger). Compression level made no difference to read speed (levels 1,
 5 and 9 all about 0.035s). Where speed matters more than size, a higher `DICTIONARY_SIZE_LIMIT` gives
-numeric columns dictionary pages too: `Bid_Price` alone then reads in 0.017s with 4 threads, the same as zstd parquet,
-but takes 16.9MB instead of 7.4MB (zstd parquet: 16.6MB). Pick the limit just above the column's distinct values per row
-group (2048 for the NBBO prices, which have up to 2277 per 122880 rows: the whole archive grows 13%, 310.7MB to
-351.2MB): a very high one (say 1000000) also dictionary-encodes unique columns such as sequence numbers, which only makes
+numeric columns dictionary pages too: `Bid_Price` alone (archived as a one-column table) then sums in 0.016s with 4
+threads instead of 0.026s, level with zstd parquet's 0.015s, but takes 19.5MB instead of 10.4MB (zstd parquet: 16.6MB);
+with one thread the plain archive is the fastest of the three (0.040s, dictionary 0.045s, zstd parquet 0.057s). Pick
+the limit above the column's distinct values per row group (4096 for the NBBO prices, which have about 1900 and up to
+2277 per 122880 rows, so 2048 would leave some row groups plain): on the whole day `sum(Bid_Price)` then takes 0.021s
+instead of 0.028s with 4 threads (zstd parquet 0.019s), and the archive grows 14%, 310.7MB to 353.2MB. A very high one (say 1000000) also dictionary-encodes unique columns such as sequence numbers, which only makes
 them larger (34.3MB to 169.5MB for `Bid_Price` and `Sequence_Number` together).
 
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
@@ -861,8 +863,8 @@ gets nothing from page-level skipping that the archive's per-row-group frames la
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
 frames of up to about 1MiB (whole row groups); writes match zstd parquet (at the default level 1: 3.5s vs 4.2s with 4
 threads, about 2.3s vs 2.2s with 12); scanning a single plain numeric column is up to 1.6x slower with 4 threads (1.2x with
-1; see faster numeric column reads above), unless `DICTIONARY_SIZE_LIMIT 2048` turns on dictionaries for the price columns
-too (archive 13% larger: 351.2MB); full scans match; remote reads
+1; see faster numeric column reads above), unless `DICTIONARY_SIZE_LIMIT 4096` turns on dictionaries for the price columns
+too (archive 14% larger: 353.2MB); full scans match; remote reads
 match or beat parquet's at 20ms per request except full scans (about 1.15x; see Remote reads); and no engine
 besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
 where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,
