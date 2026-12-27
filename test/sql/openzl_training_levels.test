@@ -2,10 +2,8 @@
 # description: openzl_train, trained compressors and non-default compression levels
 # group: [sql]
 
-# On the MinGW Windows build, OpenZL crashes intermittently at non-default compression levels and in training (a
-# segfault deep in its graph recursion on a compression thread; clean under AddressSanitizer and valgrind on Linux).
-# This file holds those tests and skips Windows until that is understood; openzl.test runs everywhere.
-require notwindows
+# (These were split out of openzl.test while they crashed on the MinGW Windows build; fixed by building without AVX2
+# there, see CMakeLists.txt.)
 
 require openzl
 
@@ -218,8 +216,7 @@ benchmark file not found
 
 # ---- non-default compression levels ----
 
-# An explicit COMPRESSION_LEVEL wins over the setting, and 1 is the default, byte for byte (9 on the MinGW build, which
-# this file skips).
+# An explicit COMPRESSION_LEVEL wins over the setting, and 1 is the default, byte for byte.
 statement ok
 SET openzl_compression_level = 5;
 

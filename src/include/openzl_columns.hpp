@@ -42,7 +42,6 @@ struct RawPiece {
 struct ColumnSplit {
 	std::vector<std::string> minis;   // one single-column parquet file per top-level column (and run of row groups)
 	std::vector<bool> has_dictionary; // per mini: some of its column chunks have dictionary pages
-	std::vector<bool> has_float;      // per mini: some of its column chunks hold FLOAT or DOUBLE values
 	std::vector<ColumnSegment> segments;
 	std::vector<RawPiece> raw;
 	uint64_t total_size = 0;
@@ -92,36 +91,14 @@ std::vector<uint64_t> BundleColumnLeaves(const BundleIndex &index, const std::st
 void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, const std::function<void(size_t)> &work);
 
 // Compresses a split's single-column files with compress(mini) on up to `threads` threads and lays out the bundle.
-// The compress callback gets each mini with its has_dictionary and has_float flags; see ColumnUsesSerialGraph.
+// The compress callback gets each mini with its has_dictionary flag; see ColumnUsesSerialGraph.
 std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
-                                    const std::function<std::string(const std::string &, bool, bool)> &compress);
+                                    const std::function<std::string(const std::string &, bool)> &compress);
 
-// MinGW builds: OpenZL's parquet graph segfaults compressing non-integer DOUBLE columns there (not on Linux or macOS,
-// clean under AddressSanitizer; independent of threads, stack size and container version), while the serial graph
-// compresses the same data fine. So FLOAT/DOUBLE columns take the serial graph on MinGW.
-#if defined(__MINGW32__)
-constexpr bool kFloatsUseSerialGraph = true;
-#else
-constexpr bool kFloatsUseSerialGraph = false;
-#endif
-
-// Whether a mini compresses with the serial graph instead of the parquet graph: always with dictionary pages (the
-// parquet graph rejects them), and on MinGW for FLOAT/DOUBLE columns. The serial graph needs frame format 24+: on
-// MinGW, a FLOAT/DOUBLE column with an older pinned format is an error rather than the parquet graph's crash.
-inline bool ColumnUsesSerialGraph(bool has_dictionary, bool has_float, int format_version) {
-	if (has_dictionary) {
-		return true;
-	}
-	if (!kFloatsUseSerialGraph || !has_float) {
-		return false;
-	}
-	if (format_version != 0 && format_version < 24) {
-		throw Error("openzl_bridge: format version " + std::to_string(format_version) +
-		            " is too old for this data on this build: FLOAT/DOUBLE columns compress with the serial graph on "
-		            "MinGW (the parquet graph crashes on them there), which needs format version 24 or later. Raise "
-		            "FORMAT_VERSION, or store the column as DECIMAL.");
-	}
-	return true;
+// Whether a mini compresses with the serial graph instead of the parquet graph: with dictionary pages, which the
+// parquet graph rejects.
+inline bool ColumnUsesSerialGraph(bool has_dictionary) {
+	return has_dictionary;
 }
 
 // Rebuilds the original parquet bytes from a whole bundle (decompresses every column). Throws Error.

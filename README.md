@@ -150,8 +150,6 @@ See "How the ergonomics functions work" below for the mechanism.
 
 ## Training
 
-> Not on the MinGW Windows build: see [Known limitations](#known-limitations).
-
 OpenZL's generic "parquet" graph (what every call above uses by default) is
 untuned -- the same graph regardless of what's actually in the data. OpenZL
 separately ships an offline **training** pipeline that searches for a better
@@ -384,20 +382,13 @@ Two build gotchas worth knowing if you touch this again:
 
 ## Known limitations
 
-- **Windows (MinGW): compression level 9 only, and don't train.** On the MinGW build, OpenZL segfaults compressing at
-  levels other than 9 (`COMPRESSION_LEVEL` / `openzl_compression_level`) and in `openzl_train`: a crash deep in its graph
-  recursion. At level 1 it crashes on the first compression, every time (rechecked on CI after v0.1.0, with the DOUBLE
-  workaround below in place). So the MinGW build keeps level 9 as its default where other platforms use level 1, and
-  its archives are 1-3% smaller but write about 3x the CPU. Level-9 compression and all reads work. None of it reproduces on Linux: clean under AddressSanitizer and valgrind, and with a
-  512KB stack; 16MB thread stacks, serial compression and disabling OpenZL's AVX dispatch did not help on Windows. CI
-  runs those tests (`test/sql/openzl_training_levels.test`) everywhere except Windows.
-- **Windows (MinGW): FLOAT/DOUBLE columns compress with the serial graph.** On the MinGW build, OpenZL's parquet graph
-  segfaults compressing non-integer DOUBLE columns (every time, independent of threads, stack size, `-O0` and container
-  version; clean on Linux and macOS and under AddressSanitizer). So with container version 3 (the default) the MinGW
-  build compresses each FLOAT/DOUBLE column with the generic serial graph instead. Those columns compress less well than
-  on other platforms; the archives read anywhere. Container versions 1-2 can't do that per column, so don't use them on
-  Windows for tables with FLOAT/DOUBLE columns. A `FORMAT_VERSION` below 24 on such a table is an error there (the
-  serial graph needs 24+). Storing the values as DECIMAL keeps them on the parquet graph.
+- **Windows (MinGW): built without AVX2.** GCC on 64-bit Windows doesn't align the stack to 32 bytes for AVX values
+  (GCC bug 54412) yet emits aligned 32-byte moves to them, and DuckDB builds Windows GCC targets with
+  `-march=haswell`, so OpenZL's AVX2 kernels segfaulted there (at every level but 9, in training, and on DOUBLE
+  columns). The MinGW build compiles the extension and OpenZL with `-mno-avx2`, so it compresses with OpenZL's
+  non-AVX2 kernels and may be somewhat slower than other platforms; it has the same defaults and features as them,
+  and its archives are the same. (Earlier releases worked around the crash with a level-9 default, the serial graph
+  for FLOAT/DOUBLE columns and no training on Windows.)
 - **OpenZL parquet graph overrun (patched).** A one-element heap overrun when a parquet segment holds only data pages
   (meta/openzl#1447) is fixed by `patches/openzl-parquet-graph-tags-bound.patch`, applied like the patch below.
 - **Compression size ceiling (root-caused, patched, guard still conservative).**
@@ -607,8 +598,7 @@ threads (`COMPRESS_THREADS 8`):
 
 Levels 7 and 8 cost as much as 9. With the default 4 threads the NBBO day writes in 3.5s at level 1, 4.3s at level 9
 and 4.4s as zstd parquet. Higher is not always smaller per column (level 1 makes `Bid_Price` alone 39% larger, other
-columns make up for it), so it's worth measuring on your data (not on the MinGW Windows build, which defaults to and needs level 9: see
-[Known limitations](#known-limitations)). `ROW_GROUP_SIZE` and
+columns make up for it), so it's worth measuring on your data. `ROW_GROUP_SIZE` and
 `ROW_GROUP_SIZE_BYTES` size the parquet row groups, which sets how
 far a chunk can overshoot `CHUNK_SIZE_BYTES` and how much the writer buffers.
 

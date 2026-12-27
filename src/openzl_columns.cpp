@@ -527,7 +527,6 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 			groups.elem_type = CT_STRUCT;
 			int64_t run_rows = 0;
 			bool run_has_dictionary = false;
-			bool run_has_float = false;
 			for (size_t r = run_begin; r < run_end; r++) {
 				TValue group = group_skeletons[r];
 				auto cols = group.Field(rg::COLUMNS);
@@ -545,9 +544,6 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 
 					TValue chunk = leaf_chunks[leaf][r];
 					auto md = chunk.Field(cc::META_DATA);
-					if (auto type = md->Field(cmd::TYPE)) {
-						run_has_float |= type->i == cmd::TYPE_FLOAT || type->i == cmd::TYPE_DOUBLE;
-					}
 					if (auto dict = md->Field(cmd::DICTIONARY_PAGE_OFFSET)) {
 						run_has_dictionary |= dict->i > 0;
 					}
@@ -619,7 +615,6 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 			mini += "PAR1";
 			split.minis.push_back(std::move(mini));
 			split.has_dictionary.push_back(run_has_dictionary);
-			split.has_float.push_back(run_has_float);
 		}
 	}
 	// Everything not inside a column chunk is a raw piece.
@@ -905,14 +900,14 @@ void ParallelFor(size_t n, size_t threads, const std::vector<size_t> &sizes, con
 }
 
 std::string CompressColumnsToBundle(const ColumnSplit &split, size_t threads,
-                                    const std::function<std::string(const std::string &, bool, bool)> &compress) {
+                                    const std::function<std::string(const std::string &, bool)> &compress) {
 	std::vector<std::string> frames(split.minis.size());
 	std::vector<size_t> sizes;
 	for (auto &mini : split.minis) {
 		sizes.push_back(mini.size());
 	}
 	ParallelFor(split.minis.size(), threads, sizes,
-	            [&](size_t c) { frames[c] = compress(split.minis[c], split.has_dictionary[c], split.has_float[c]); });
+	            [&](size_t c) { frames[c] = compress(split.minis[c], split.has_dictionary[c]); });
 	return BuildColumnBundle(split, frames);
 }
 

@@ -1249,28 +1249,17 @@ void OpenzlFileHandle::Close() {
 		// (not parquet, encrypted, ...) is stored as one frame below.
 		openzl_bridge::ColumnSplit split;
 		if (openzl_bridge::SplitParquetColumns(*write_buffer, split, write_settings.column_frame_bytes)) {
-			// Checked before the try below: a column the serial graph must take but can't (MinGW, FLOAT/DOUBLE, a frame
-			// format older than 24) is an error, not a fall back to the single parquet-graph frame that crashes there.
-			try {
-				for (size_t c = 0; c < split.minis.size(); c++) {
-					openzl_bridge::ColumnUsesSerialGraph(split.has_dictionary[c], split.has_float[c],
-					                                     write_settings.graph.format_version);
-				}
-			} catch (const openzl_bridge::Error &e) {
-				drop_dest();
-				throw IOException("OpenzlFileSystem: cannot write \"%s\": %s", GetPath(), e.what());
-			}
 			try {
 				size_t threads = write_settings.compress_threads;
 				if (threads == 0) {
 					threads = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
 				}
 				compressed = openzl_bridge::CompressColumnsToBundle(
-				    split, threads, [&](const string &mini, bool has_dictionary, bool has_float) {
-					    // A column with dictionary pages (or, on MinGW, floating-point values) compresses with the
-					    // serial graph instead of sending the whole file down the generic path.
+				    split, threads, [&](const string &mini, bool has_dictionary) {
+					    // A column with dictionary pages compresses with the serial graph instead of sending the whole
+					    // file down the generic path.
 					    auto graph = write_settings.graph;
-					    if (openzl_bridge::ColumnUsesSerialGraph(has_dictionary, has_float, graph.format_version)) {
+					    if (openzl_bridge::ColumnUsesSerialGraph(has_dictionary)) {
 						    graph.profile = "serial";
 					    }
 					    return openzl_bridge::CompressParquetBytesToString(

@@ -1136,8 +1136,7 @@ SELECT (SELECT content FROM read_blob('__TEST_DIR__/openzl_nodict_setting.zl')) 
 ----
 true
 
-# Container version 2 (one frame per chunk, all through the parquet graph) stays plain. (Without the DOUBLE column:
-# on MinGW the parquet graph crashes on doubles, and versions 1-2 can't route a column to the serial graph.)
+# Container version 2 (one frame per chunk, all through the parquet graph) stays plain.
 statement ok
 COPY (SELECT id, exch, uniq FROM dct) TO '__TEST_DIR__/openzl_dict_v2.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, CONTAINER_VERSION 2);
 
@@ -1147,8 +1146,7 @@ SELECT count(*) FROM (SELECT id, exch, uniq FROM dct EXCEPT ALL SELECT * FROM re
 0
 
 # The serial graph that compresses dictionary columns needs frame format 24+: automatic mode stays plain for an
-# older pinned version, and an explicit limit says why it can't. (Without the DOUBLE column: on MinGW, doubles take
-# the serial graph too, so an old pinned format is an error there.)
+# older pinned version, and an explicit limit says why it can't.
 statement ok
 COPY (SELECT id, exch, uniq FROM dct) TO '__TEST_DIR__/openzl_dict_v20.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 0, FORMAT_VERSION 20);
 

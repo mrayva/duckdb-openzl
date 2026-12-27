@@ -47,13 +47,8 @@ constexpr size_t kDefaultMaxCompressBytes = 500000000ULL;
 // Default OpenZL compression level (openzl_compression_level, COMPRESSION_LEVEL; 1-9). Level 1: on the typed NBBO day
 // and a synthetic lineitem table, levels 7-9 spent about 3x the CPU of level 1 for 1-2% smaller archives (most of it in
 // OpenZL's zstd backend and its per-frame numeric selector), with the same read speed. Level 9 is the
-// maximum-compression option. MinGW builds keep level 9: OpenZL segfaults compressing at other levels there (every
-// time at level 1, from the first compression; see Known limitations in the README).
-#if defined(__MINGW32__)
-constexpr int kDefaultCompressionLevel = 9;
-#else
+// maximum-compression option.
 constexpr int kDefaultCompressionLevel = 1;
-#endif
 // Default chunk size for COPY ... FORMAT OPENZL: comfortably under the cap even
 // after a row group of overshoot. 32MB: small enough that a version-2 archive can skip most of a table by
 // row-group statistics and that scan threads decompress different chunks in parallel, for about +0.75% size
