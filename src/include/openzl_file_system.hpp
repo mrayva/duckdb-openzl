@@ -74,9 +74,9 @@ struct OpenzlChunkData {
 	bool IsBundle();
 	void ReadBundle(char *out, uint64_t n, uint64_t location);
 	// Fetches and decompresses column (mini) `column` of the bundle if no other read has; returns it.
-	std::shared_ptr<const string> LoadColumn(size_t column);
+	std::shared_ptr<const openzl_bridge::Bytes> LoadColumn(size_t column);
 	// Decompresses `frame` as column `column` and keeps it (the caller holds that column's lock).
-	std::shared_ptr<const string> StoreColumn(size_t column, const string &frame);
+	std::shared_ptr<const openzl_bridge::Bytes> StoreColumn(size_t column, const string &frame);
 	// Decompressed bytes this chunk holds (whole chunk or columns), for the cross-query cache.
 	uint64_t CachedBytes();
 };

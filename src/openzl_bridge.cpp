@@ -10,6 +10,7 @@
 #include "openzl/cpp/CParam.hpp"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/cpp/FrameInfo.hpp"
 #include "openzl/cpp/Exception.hpp"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_version.h"
@@ -183,7 +184,9 @@ namespace {
 // (whole v1/v2 chunks) take a fresh context, so a thread never keeps a big chunk's buffers.
 constexpr size_t kReusedContextMaxBytes = 4u << 20;
 
-std::string DecompressSerialFrame(const std::string &frame) {
+// Runs `work` with this thread's reused decompression context when the frame is small enough, else a fresh one.
+template <class T, class F>
+T WithDCtx(const std::string &frame, F work) {
 #if !defined(__MINGW32__) // MinGW's thread_local destructors are unreliable in DLLs
 	ZL_Report size = ZL_getDecompressedSize(frame.data(), frame.size());
 	if (!ZL_isError(size) && ZL_validResult(size) <= kReusedContextMaxBytes) {
@@ -192,7 +195,7 @@ std::string DecompressSerialFrame(const std::string &frame) {
 			dctx.reset(new openzl::DCtx());
 		}
 		try {
-			return dctx->decompressSerial(frame);
+			return work(*dctx);
 		} catch (...) {
 			dctx.reset(); // don't reuse a context that failed midway
 			throw;
@@ -200,7 +203,11 @@ std::string DecompressSerialFrame(const std::string &frame) {
 	}
 #endif
 	openzl::DCtx dctx;
-	return dctx.decompressSerial(frame);
+	return work(dctx);
+}
+
+std::string DecompressSerialFrame(const std::string &frame) {
+	return WithDCtx<std::string>(frame, [&](openzl::DCtx &dctx) { return dctx.decompressSerial(frame); });
 }
 } // namespace
 
@@ -214,6 +221,28 @@ std::string DecompressFrame(const std::string &frame, const std::string &label) 
 		ThrowIfNewer(frame.substr(0, 8), label);
 		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
 	}
+}
+
+Bytes DecompressFrameToBytes(const std::string &frame, const std::string &label) {
+	Bytes out;
+	if (IsColumnBundle(frame)) {
+		auto whole = ReassembleBundle(frame, label);
+		out.size = whole.size();
+		out.data.reset(new char[out.size ? out.size : 1]);
+		memcpy(out.data.get(), whole.data(), out.size);
+		return out;
+	}
+	try {
+		const size_t capacity = openzl::FrameInfo(frame).outputContentSize(0);
+		out.data.reset(new char[capacity ? capacity : 1]); // default-initialized: no zero-fill
+		out.size = WithDCtx<size_t>(frame, [&](openzl::DCtx &dctx) {
+			return dctx.decompressSerial(openzl::poly::span<char>(out.data.get(), capacity), frame);
+		});
+	} catch (const std::exception &e) {
+		ThrowIfNewer(frame.substr(0, 8), label);
+		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
+	}
+	return out;
 }
 
 size_t ChunkCount(const std::string &path) {

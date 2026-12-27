@@ -520,7 +520,7 @@ struct OpenzlChunkData::Bundle {
 	};
 	std::vector<Span> spans; // tiles [0, total), sorted
 	std::vector<std::unique_ptr<std::mutex>> column_locks;
-	std::vector<std::shared_ptr<const string>> columns;
+	std::vector<std::shared_ptr<const openzl_bridge::Bytes>> columns;
 	std::atomic<uint64_t> cached_bytes {0};
 	// Remote read-ahead (see LoadColumn): each column's parquet leaf (BundleColumnLeaves; empty: no read-ahead), and
 	// the compressed frames fetched ahead of use, each under its column's lock.
@@ -592,24 +592,24 @@ bool OpenzlChunkData::IsBundle() {
 	return true;
 }
 
-std::shared_ptr<const string> OpenzlChunkData::StoreColumn(size_t column_index, const string &frame) {
+std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::StoreColumn(size_t column_index, const string &frame) {
 	auto &b = *bundle;
-	std::shared_ptr<const string> column;
+	std::shared_ptr<const openzl_bridge::Bytes> column;
 	try {
-		column = std::make_shared<const string>(openzl_bridge::DecompressFrame(frame, label));
+		column = std::make_shared<const openzl_bridge::Bytes>(openzl_bridge::DecompressFrameToBytes(frame, label));
 	} catch (const openzl_bridge::Error &e) {
 		throw IOException("OpenzlFileSystem: %s", e.what());
 	}
-	if (column->size() != b.index.columns[column_index].mini_size) {
+	if (column->size != b.index.columns[column_index].mini_size) {
 		throw IOException("OpenzlFileSystem: %s: a column decompressed to the wrong size", label);
 	}
 	g_decompressed_chunks++;
 	b.columns[column_index] = column;
-	b.cached_bytes += column->size();
+	b.cached_bytes += column->size;
 	return column;
 }
 
-std::shared_ptr<const string> OpenzlChunkData::LoadColumn(size_t column_index) {
+std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t column_index) {
 	auto &b = *bundle;
 	std::lock_guard<std::mutex> column_guard(*b.column_locks[column_index]);
 	if (b.columns[column_index]) {
@@ -704,7 +704,7 @@ void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
 		} else {
 			auto &seg = b.index.segments[it->item];
 			auto column = LoadColumn(seg.column);
-			memcpy(out, column->data() + seg.mini_offset + within, take);
+			memcpy(out, column->data.get() + seg.mini_offset + within, take);
 		}
 		out += take;
 		location += take;

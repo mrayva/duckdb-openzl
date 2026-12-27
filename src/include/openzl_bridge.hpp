@@ -169,6 +169,14 @@ bool ReadContainerIndex(uint64_t size, const RangeReader &read, std::vector<Chun
 std::string ParquetFooter(const std::string &bytes);
 // Decompress one OpenZL frame held in memory (`label` names it in errors).
 std::string DecompressFrame(const std::string &frame, const std::string &label);
+// Bytes in a buffer that is never zero-filled first: a scan decompresses every column frame it reads, and zeroing
+// the output before decompressing into it was a whole extra pass over memory.
+struct Bytes {
+	std::unique_ptr<char[]> data;
+	size_t size = 0;
+};
+// DecompressFrame into such a buffer.
+Bytes DecompressFrameToBytes(const std::string &frame, const std::string &label);
 
 // Where ChunkedArchiveWriter puts its bytes. Write is called in order; then exactly one of Close/Abort.
 struct ByteSink {
