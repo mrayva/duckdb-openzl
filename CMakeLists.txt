@@ -97,11 +97,14 @@ foreach(OPENZL_PATCH_NAME openzl-parquet-token-bound.patch
   endif()
 endforeach()
 
-# MinGW: GCC doesn't align the stack to 32 bytes for AVX values on 64-bit Windows (GCC bug 54412) yet emits aligned
-# 32-byte moves to them, and DuckDB builds Windows GCC targets with -march=haswell, so OpenZL's AVX2 kernels segfaulted
-# (a vmovdqa to a 16-byte-aligned return slot in its split transpose). Build without AVX2 there: an explicit -mno-avx2
-# overrides -march's ISA set whatever the order. (The assembler's -muse-unaligned-vector-move would keep AVX2, but the
-# Rtools 4.2 binutils that DuckDB's MinGW build uses predates it.)
+# MinGW: GCC doesn't align the stack to 32 bytes for AVX values on 64-bit
+# Windows (GCC bug 54412) yet emits aligned 32-byte moves to them, and DuckDB
+# builds Windows GCC targets with -march=haswell, so OpenZL's AVX2 kernels
+# segfaulted (a vmovdqa to a 16-byte-aligned return slot in its split
+# transpose). Build without AVX2 there: an explicit -mno-avx2 overrides -march's
+# ISA set whatever the order. (The assembler's -muse-unaligned-vector-move would
+# keep AVX2, but the Rtools 4.2 binutils that DuckDB's MinGW build uses predates
+# it.)
 if(MINGW)
   add_compile_options(-mno-avx2)
 endif()
