@@ -729,7 +729,7 @@ Same typed NBBO day, best of 6:
 
 With 4 threads the whole suite stays level or improves: all 30 columns hashed 0.802s -> 0.787s (zstd parquet 0.783s),
 `WHERE Time BETWEEN ...` 0.108s -> 0.105s (0.139s); size 303.5MB -> 306.6MB (zstd parquet 394.7MB), write time unchanged
-(8.4s). What remains on 4 threads is the encoding, not OpenZL: OpenZL's parquet graph takes plain pages only, so DuckDB
+(8.4s at the time; see faster writes below). What remains on 4 threads is the encoding, not OpenZL: OpenZL's parquet graph takes plain pages only, so DuckDB
 decodes 157MB of plain 8-byte values where zstd parquet's dictionary-encoded column holds 30MB of bit-packed indices, and
 plain-encoded zstd parquet takes 0.033s for the same query. Compression level made no difference to read speed (levels 1,
 5 and 9 all about 0.035s). Where speed matters more than size, a high `DICTIONARY_SIZE_LIMIT` (say 1000000) gives
@@ -743,6 +743,23 @@ but takes 16.9MB instead of 7.4MB (zstd parquet: 16.6MB).
 staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; each in flight holds ~4x the chunk size).
 The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet
 (`FILE_SIZE_BYTES` is approximate: files rotate on chunk boundaries, sized from the archive's compression ratio so far).
+
+After v0.1.0, writes take about half as long again: the NBBO day writes in 4.0s instead of 8.4s with 4 threads, the
+same as zstd parquet (4.2s). Profiling showed two serial steps:
+
+- *Parquet's row-group encoding ran on one thread.* In DuckDB's order-preserving batch COPY, row groups are meant to be
+  prepared (encoded) in parallel and only flushed in order. The extension prepared them at flush time, because a
+  prepared row group seemed tied to one chunk's parquet writer. It isn't -- it carries its own layout, and DuckDB's
+  batch COPY itself prepares against one file's writer and flushes into rotated files -- so row groups are now encoded
+  in parallel against a writer kept for that, and the flush only appends them to the current chunk.
+- *Splitting a chunk into columns was quadratic in its size.* Each column frame's footer started as a copy of the whole
+  chunk footer, every row group with every column chunk. Footers now start from skeletons without them: a 2.6GB
+  single-chunk write (`CHUNK_SIZE_BYTES 0`) went from 17.2s to 13.0s.
+
+Chunks now also rotate on the parquet writer's own byte count: DuckDB 2.0 writes row groups asynchronously, so the
+staging file lags behind what was written, and the archive's 40 chunks are now closer to `CHUNK_SIZE_BYTES` (33 before).
+With more threads the write is bound by OpenZL's compression (about 40s of CPU for the day): 4.0s with 12 threads
+and `COMPRESS_THREADS 8`, where zstd parquet takes 1.75s.
 
 **Compatibility.** v0.1.0 (the first tagged release) reads archives written by every earlier build: the tests read
 fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chunked, plain and `openzl://` files) and by
@@ -759,10 +776,13 @@ fixtures written by the untagged `duckdb-2.0` build before it (`49fdbe8fb1`; chu
 builds: older builds reject newer archives with an error (a misleading "Corrupt OpenZL compressed frame"), never a crash.
 
 What still differs from plain parquet: every reader needs this extension; a query decompresses each column it reads in
-frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes are
-about 2x slower than zstd parquet; a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
+frames of up to about 1MiB (whole row groups), where parquet can also skip single pages inside a row group; writes match
+zstd parquet with 4 threads but stop scaling past that (OpenZL's compression CPU: about 2.3x slower with 12); a single plain numeric column reads about 1.7x slower with 4 threads (faster with 1;
 `sum(Bid_Price)` above), unless numeric dictionaries are turned on at parquet's size; full scans match; and no engine
-besides DuckDB-with-this-extension reads `.zl`.
+besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
+where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,
+and DuckDB 2.0 uses only row counts, not column statistics, for a multi-file scan (plain parquet split into files scans
+the same way). A single-chunk archive gets the shortcut.
 
 ## Storing a DuckLake as OpenZL archives
 

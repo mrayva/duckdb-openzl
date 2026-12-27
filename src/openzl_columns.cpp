@@ -467,6 +467,29 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 	ColumnSplit split;
 	split.total_size = n;
 	const size_t n_groups = row_groups->elems.size();
+	// Each mini's footer starts from these skeletons: the file footer without its row groups, and each row group
+	// without its column chunks. Copying the full footer (every row group with every column chunk) for each mini made
+	// splitting quadratic in the chunk's size -- several seconds for a 2.6GB chunk, on one thread.
+	TValue meta_skeleton = meta;
+	meta_skeleton.Field(fmd::ROW_GROUPS)->elems.clear();
+	std::vector<TValue> group_skeletons;
+	group_skeletons.reserve(n_groups);
+	for (size_t r = 0; r < n_groups; r++) {
+		const auto &source = row_groups->elems[r];
+		TValue group;
+		group.type = source.type;
+		for (const auto &f : source.fields) {
+			if (f.first == rg::COLUMNS) {
+				TValue cols;
+				cols.type = f.second.type;
+				cols.elem_type = f.second.elem_type;
+				group.fields.emplace_back(f.first, std::move(cols));
+			} else {
+				group.fields.push_back(f);
+			}
+		}
+		group_skeletons.push_back(std::move(group));
+	}
 	for (size_t c = 0; c < n_cols; c++) {
 		const Field &field = fields[c];
 		// Runs of row groups, one frame each: a run takes row groups while this field's bytes in it stay within
@@ -505,9 +528,8 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 			bool run_has_dictionary = false;
 			bool run_has_float = false;
 			for (size_t r = run_begin; r < run_end; r++) {
-				TValue group = row_groups->elems[r];
+				TValue group = group_skeletons[r];
 				auto cols = group.Field(rg::COLUMNS);
-				cols->elems.clear();
 				int64_t byte_size = 0, compressed_size = 0;
 				uint64_t first_start = 0;
 				for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
@@ -570,7 +592,7 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 				}
 				groups.elems.push_back(std::move(group));
 			}
-			TValue m = meta;
+			TValue m = meta_skeleton;
 			m.SetInt(fmd::NUM_ROWS, CT_I64, run_rows);
 			auto ms = m.Field(fmd::SCHEMA);
 			TValue root = ms->elems[0];

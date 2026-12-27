@@ -870,6 +870,23 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 	// For FILE_SIZE_BYTES: compressed and canonical bytes of the chunks appended so far.
 	uint64_t appended_compressed = 0;
 	uint64_t appended_raw = 0;
+	// Batch mode: a parquet writer used only to prepare (encode) row groups, in parallel on DuckDB's threads, so the
+	// serial flush just appends them to the current chunk's writer. A prepared row group carries its own layout and
+	// can be flushed into any writer of the same schema -- DuckDB's batch COPY prepares against one file's state and
+	// flushes into rotated files the same way. Nothing is ever flushed into this writer: it stages to an in-memory
+	// buffer holding parquet's 4-byte header, discarded with the state.
+	unique_ptr<GlobalFunctionData> prepare_parquet_state;
+	string prepare_parquet_path;
+
+	~OpenzlCopyGlobalState() override {
+		prepare_parquet_state.reset();
+		if (!prepare_parquet_path.empty()) {
+			try {
+				OpenzlBufferFileSystem::TakeBuffer(prepare_parquet_path);
+			} catch (...) { // NOLINT: nothing to discard
+			}
+		}
+	}
 };
 
 struct OpenzlCopyLocalState : public LocalFunctionData {
@@ -1298,9 +1315,14 @@ struct DuckFileSink : openzl_bridge::ByteSink {
 	unique_ptr<FileHandle> handle;
 };
 
-// Current staged size of the chunk in progress (bytes the parquet writer has
-// flushed so far; a row group's worth may still be buffered in memory).
+// Current staged size of the chunk in progress. The parquet writer's own count (file_size_bytes, which DuckDB's
+// FILE_SIZE_BYTES rotation uses) includes bytes still in flight: DuckDB 2.0 writes row groups through a batched
+// writer, so the staging file itself lags behind -- by most of a chunk once row groups are prepared in parallel
+// and flushed back to back. Otherwise, the bytes that reached the staging file or buffer.
 static size_t OpenzlStagedBytes(OpenzlCopyBindData &bind_data, OpenzlCopyGlobalState &gstate) {
+	if (bind_data.parquet_copy_function.file_size_bytes && gstate.parquet_global_state) {
+		return bind_data.parquet_copy_function.file_size_bytes(*gstate.parquet_global_state);
+	}
 	if (bind_data.in_memory) {
 		return OpenzlBufferFileSystem::PeekSize(gstate.tmp_parquet_path);
 	}
@@ -1325,6 +1347,9 @@ static unique_ptr<GlobalFunctionData> OpenzlCopyInitGlobal(ClientContext &contex
 	});
 	result->archive->SetContainerVersion(bind_data.container_version);
 	OpenzlStartChunk(context, bind_data, *result);
+	result->prepare_parquet_path = OpenzlBufferFileSystem::GenerateUniquePath();
+	result->prepare_parquet_state = bind_data.parquet_copy_function.copy_to_initialize_global(
+	    context, *bind_data.parquet_bind_data, result->prepare_parquet_path);
 	return std::move(result);
 }
 
@@ -1358,11 +1383,11 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 
 // Batch mode (DuckDB's ordered batch COPY, used when insertion order is preserved): the operator collects
 // row-group-sized batches -- honouring ROW_GROUP_SIZE / ROW_GROUP_SIZE_BYTES, which DuckDB 2.0 applies only here
-// -- and flushes them in order on one thread. Each batch becomes one parquet row group of the current chunk;
-// parquet's own prepare step runs at flush time, because a prepared row group belongs to one chunk's writer and
-// a chunk can rotate between batches.
+// -- prepares them in parallel and flushes them in order on one thread. Each batch becomes one parquet row group of
+// the current chunk. Parquet's prepare step (encoding the row group, most of the staging work) runs in prepare_batch
+// against prepare_parquet_state, so it no longer serializes behind the flush; see OpenzlCopyGlobalState.
 struct OpenzlPreparedBatch : public PreparedBatchData {
-	unique_ptr<ColumnDataCollection> collection;
+	unique_ptr<PreparedBatchData> prepared;
 };
 
 static CopyFunctionExecutionMode OpenzlCopyExecutionMode(bool preserve_insertion_order, bool supports_batch_index) {
@@ -1373,8 +1398,13 @@ static CopyFunctionExecutionMode OpenzlCopyExecutionMode(bool preserve_insertion
 static unique_ptr<PreparedBatchData> OpenzlCopyPrepareBatch(ClientContext &context, FunctionData &bind_data,
                                                             GlobalFunctionData &gstate,
                                                             unique_ptr<ColumnDataCollection> collection) {
+	auto &bd = bind_data.Cast<OpenzlCopyBindData>();
+	auto &state = gstate.Cast<OpenzlCopyGlobalState>();
 	auto result = make_uniq<OpenzlPreparedBatch>();
-	result->collection = std::move(collection);
+	if (collection && collection->Count() > 0) {
+		result->prepared = bd.parquet_copy_function.prepare_batch(context, *bd.parquet_bind_data,
+		                                                          *state.prepare_parquet_state, std::move(collection));
+	}
 	return std::move(result);
 }
 
@@ -1383,17 +1413,15 @@ static void OpenzlCopyFlushBatch(ClientContext &context, FunctionData &bind_data
 	auto &bind_data = bind_data_p.Cast<OpenzlCopyBindData>();
 	auto &gstate = gstate_p.Cast<OpenzlCopyGlobalState>();
 	auto &batch = batch_p.Cast<OpenzlPreparedBatch>();
-	if (!batch.collection || batch.collection->Count() == 0) {
+	if (!batch.prepared) {
 		return;
 	}
 	if (bind_data.chunk_size_bytes > 0 && OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
 		OpenzlEndChunk(context, bind_data, gstate);
 		OpenzlStartChunk(context, bind_data, gstate);
 	}
-	auto &pq = bind_data.parquet_copy_function;
-	auto prepared = pq.prepare_batch(context, *bind_data.parquet_bind_data, *gstate.parquet_global_state,
-	                                 std::move(batch.collection));
-	pq.flush_batch(context, *bind_data.parquet_bind_data, *gstate.parquet_global_state, *prepared);
+	bind_data.parquet_copy_function.flush_batch(context, *bind_data.parquet_bind_data, *gstate.parquet_global_state,
+	                                            *batch.prepared);
 }
 
 // FILE_SIZE_BYTES: the archive's size so far -- compressed bytes already appended, plus the chunks still being
