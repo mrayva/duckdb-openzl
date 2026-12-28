@@ -680,6 +680,30 @@ SELECT count(*), max(id) FROM read_openzl('__TEST_DIR__/openzl_order.zl') WHERE 
 ----
 2048	22527
 
+# Every chunk has rows, even with a CHUNK_SIZE_BYTES smaller than a fresh writer's 4-byte header (the first chunk used
+# to be rotated out empty), in batch (ordered) and regular (unordered) COPY.
+statement ok
+COPY (SELECT range AS id FROM range(40000)) TO '__TEST_DIR__/openzl_tiny_chunks.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1, ROW_GROUP_SIZE 2048);
+
+query II
+SELECT count(*) = openzl_chunk_count('__TEST_DIR__/openzl_tiny_chunks.zl'), min(n) > 0 FROM (SELECT filename, count(*) AS n FROM read_openzl('__TEST_DIR__/openzl_tiny_chunks.zl', filename := true) GROUP BY filename);
+----
+true	true
+
+statement ok
+SET preserve_insertion_order = false;
+
+statement ok
+COPY (SELECT range AS id FROM range(40000)) TO '__TEST_DIR__/openzl_tiny_chunks_r.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1, ROW_GROUP_SIZE 2048);
+
+statement ok
+RESET preserve_insertion_order;
+
+query III
+SELECT count(*) = openzl_chunk_count('__TEST_DIR__/openzl_tiny_chunks_r.zl'), min(n) > 0, sum(n) FROM (SELECT filename, count(*) AS n FROM read_openzl('__TEST_DIR__/openzl_tiny_chunks_r.zl', filename := true) GROUP BY filename);
+----
+true	true	40000
+
 # A single chunk addressed by its unpadded number still opens.
 query II
 SELECT count(*), min(id) FROM read_parquet('openzl://__TEST_DIR__/openzl_order.zl#chunk=5');
