@@ -798,6 +798,16 @@ struct OpenzlCopyBindData : public FunctionData {
 	vector<StagingPart> parts;
 	// The merged file's top-level columns, in the COPY's order: {part, column within the part}.
 	vector<std::pair<size_t, size_t>> merge_order;
+	// When string columns get the higher limit: the same string columns again at the other columns' limit, staged
+	// only while a chunk has fewer than alt_max_rows rows (five times the string limit: one full row group by
+	// default) and less than kOpenzlAltMaxBytes staged. In a full row group the string limit lets only columns with
+	// at most a fifth distinct values take a dictionary; a shorter one (a small table, a table's tail) can take one for
+	// mostly unique values, which only makes the column larger. So at the end of such a chunk each string column
+	// keeps whichever encoding compresses smaller. `alt.columns` equals parts[alt_source].columns.
+	bool has_alt = false;
+	StagingPart alt;
+	size_t alt_source = 0;
+	idx_t alt_max_rows = 0;
 	// '' = use the generic "parquet" graph (default).
 	string trained_compressor_path;
 	int compression_level = openzl_bridge::kDefaultCompressionLevel; // set from openzl_compression_level at bind time
@@ -844,6 +854,14 @@ struct OpenzlCopyBindData : public FunctionData {
 		}
 		result->merge_order = merge_order;
 		result->string_dictionary_size_limit = string_dictionary_size_limit;
+		result->has_alt = has_alt;
+		result->alt_source = alt_source;
+		result->alt_max_rows = alt_max_rows;
+		if (has_alt) {
+			result->alt.bind = alt.bind->Copy();
+			result->alt.columns = alt.columns;
+			result->alt.types = alt.types;
+		}
 		result->trained_compressor_path = trained_compressor_path;
 		result->compression_level = compression_level;
 		result->in_memory = in_memory;
@@ -866,6 +884,9 @@ struct OpenzlCopyBindData : public FunctionData {
 			if (!parts[k].bind->Equals(*other.parts[k].bind) || parts[k].columns != other.parts[k].columns) {
 				return false;
 			}
+		}
+		if (has_alt != other.has_alt || (has_alt && !alt.bind->Equals(*other.alt.bind))) {
+			return false;
 		}
 		return string_dictionary_size_limit == other.string_dictionary_size_limit &&
 		       trained_compressor_path == other.trained_compressor_path &&
@@ -896,6 +917,7 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 	// already staged its 4-byte header, so with a CHUNK_SIZE_BYTES that small the first write used to rotate out an
 	// empty chunk.
 	bool current_chunk_has_rows = false;
+	idx_t current_chunk_rows = 0;
 	// Chunks being compressed in the background, appended to the archive in order.
 	struct PendingChunk {
 		std::future<std::string> frame;
@@ -913,9 +935,23 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 	// buffer holding parquet's 4-byte header, discarded with the state.
 	vector<unique_ptr<GlobalFunctionData>> prepare_parquet_states; // per staging part
 	vector<string> prepare_parquet_paths;
+	// The alternative string staging (OpenzlCopyBindData::alt) of the open chunk, while it is small.
+	string alt_path;
+	unique_ptr<GlobalFunctionData> alt_global;
+	std::atomic<bool> alt_active {false};
+	unique_ptr<GlobalFunctionData> alt_prepare_state;
+	string alt_prepare_path;
 
 	~OpenzlCopyGlobalState() override {
 		prepare_parquet_states.clear();
+		alt_prepare_state.reset();
+		alt_global.reset();
+		if (!alt_prepare_path.empty()) {
+			prepare_parquet_paths.push_back(alt_prepare_path);
+		}
+		if (!alt_path.empty() && StringUtil::StartsWith(alt_path, "openzl-buffer://")) {
+			prepare_parquet_paths.push_back(alt_path);
+		}
 		for (auto &path : prepare_parquet_paths) {
 			try {
 				OpenzlBufferFileSystem::TakeBuffer(path);
@@ -927,7 +963,12 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 
 struct OpenzlCopyLocalState : public LocalFunctionData {
 	vector<unique_ptr<LocalFunctionData>> parquet_local_states; // per staging part
+	unique_ptr<LocalFunctionData> alt_local;
 };
+
+// The alternative string staging (OpenzlCopyBindData::alt) also stops once a chunk has staged this much: it doubles
+// the staged string columns and compresses them twice more at the chunk's end.
+static constexpr size_t kOpenzlAltMaxBytes = 64 << 20;
 
 // Parquet writer options COPY ... FORMAT OPENZL passes through to the staging parquet writer. The others don't apply:
 // the archive always stages uncompressed V1 pages, and it drops page indexes and bloom filters when it builds the
@@ -1181,7 +1222,7 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 			(can_split && (id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BLOB) ? string_columns : other_columns)
 			    .push_back(c);
 		}
-		auto add_part = [&](const vector<column_t> &columns, idx_t limit) {
+		auto make_part = [&](const vector<column_t> &columns, idx_t limit) {
 			OpenzlCopyBindData::StagingPart part;
 			part.columns = columns;
 			vector<Identifier> part_names;
@@ -1192,8 +1233,12 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 			parquet_info.options["dictionary_size_limit"] = {Value::BIGINT(static_cast<int64_t>(limit))};
 			CopyFunctionBindInput parquet_bind_input(parquet_info);
 			part.bind = result->parquet_copy_function.copy_to_bind(context, parquet_bind_input, part_names, part.types);
-			result->parts.push_back(std::move(part));
+			return part;
 		};
+		auto add_part = [&](const vector<column_t> &columns, idx_t limit) {
+			result->parts.push_back(make_part(columns, limit));
+		};
+		const idx_t base_limit = result->dictionary_size_limit;
 		if (string_columns.empty() || other_columns.empty()) {
 			// One writer: every column is a string (it takes the string limit) or none is (or no split applies).
 			vector<column_t> all;
@@ -1202,12 +1247,20 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 			}
 			if (!string_columns.empty()) {
 				result->dictionary_size_limit = static_cast<idx_t>(string_limit);
+				result->has_alt = true;
+				result->alt = make_part(all, base_limit);
+				result->alt_source = 0;
+				result->alt_max_rows = static_cast<idx_t>(string_limit) * 5;
 			}
 			add_part(all, result->dictionary_size_limit);
 		} else {
 			result->string_dictionary_size_limit = static_cast<idx_t>(string_limit);
 			add_part(string_columns, result->string_dictionary_size_limit);
 			add_part(other_columns, result->dictionary_size_limit);
+			result->has_alt = true;
+			result->alt = make_part(string_columns, base_limit);
+			result->alt_source = 0;
+			result->alt_max_rows = static_cast<idx_t>(string_limit) * 5;
 			result->merge_order.resize(sql_types.size());
 			for (size_t k = 0; k < result->parts.size(); k++) {
 				for (size_t i = 0; i < result->parts[k].columns.size(); i++) {
@@ -1239,8 +1292,16 @@ static void OpenzlStartChunk(ClientContext &context, OpenzlCopyBindData &bind_da
 		gstate.parquet_global_states.push_back(bind_data.parquet_copy_function.copy_to_initialize_global(
 		    context, *bind_data.parts[k].bind, gstate.tmp_parquet_paths[k]));
 	}
+	if (bind_data.has_alt) {
+		gstate.alt_path = bind_data.in_memory ? OpenzlBufferFileSystem::GenerateUniquePath()
+		                                      : gstate.final_zl_path + ".openzl_staging_alt.parquet";
+		gstate.alt_global =
+		    bind_data.parquet_copy_function.copy_to_initialize_global(context, *bind_data.alt.bind, gstate.alt_path);
+		gstate.alt_active = true;
+	}
 	gstate.current_chunk_open = true;
 	gstate.current_chunk_has_rows = false;
+	gstate.current_chunk_rows = 0;
 }
 
 // Compresses one staged chunk; with FALLBACK_TO_GENERIC a failing trained compressor is retried with the generic graph.
@@ -1259,6 +1320,19 @@ static std::string CompressChunkWithFallback(const OpenzlCopyBindData &bind_data
 	                                                   bind_data.max_compress_bytes, bind_data.graph);
 }
 
+// Compresses one single-column file of a column bundle: dictionary columns with the serial graph, the rest with the
+// parquet graph.
+static std::string CompressColumnFile(const OpenzlCopyBindData &bind_data, const std::string &mini,
+                                      bool has_dictionary) {
+	if (openzl_bridge::ColumnUsesSerialGraph(has_dictionary)) {
+		auto graph = bind_data.graph;
+		graph.profile = "serial";
+		return openzl_bridge::CompressParquetBytesToString(mini, "", bind_data.compression_level,
+		                                                   bind_data.max_compress_bytes, graph);
+	}
+	return CompressChunkWithFallback(bind_data, mini);
+}
+
 // Container version 3: one frame per top-level parquet column (a column bundle), so readers decompress only the
 // columns they read. Falls back to one frame for chunks it can't split and with a trained compressor,
 // which is trained on the whole schema and wouldn't fit single-column files.
@@ -1270,13 +1344,7 @@ static std::string CompressChunk(const OpenzlCopyBindData &bind_data, const std:
 			// nothing left to overlap with -- doesn't wait on one core.
 			return openzl_bridge::CompressColumnsToBundle(
 			    split, bind_data.compress_threads, [&](const std::string &mini, bool has_dictionary) {
-				    if (openzl_bridge::ColumnUsesSerialGraph(has_dictionary)) {
-					    auto graph = bind_data.graph;
-					    graph.profile = "serial";
-					    return openzl_bridge::CompressParquetBytesToString(mini, "", bind_data.compression_level,
-					                                                       bind_data.max_compress_bytes, graph);
-				    }
-				    return CompressChunkWithFallback(bind_data, mini);
+				    return CompressColumnFile(bind_data, mini, has_dictionary);
 			    });
 		}
 	}
@@ -1401,6 +1469,65 @@ static std::string OpenzlTakeStaged(ClientContext &context, OpenzlCopyBindData &
 	return bytes;
 }
 
+// Stops staging the alternative string encoding for the open chunk (past its row or byte limit, or it missed
+// a batch) and discards what it staged.
+static void OpenzlDropAlt(ClientContext &context, OpenzlCopyBindData &bind_data, OpenzlCopyGlobalState &gstate) {
+	gstate.alt_active = false;
+	if (!gstate.alt_global) {
+		return;
+	}
+	bind_data.parquet_copy_function.copy_to_finalize(context, *bind_data.alt.bind, *gstate.alt_global);
+	gstate.alt_global.reset();
+	auto path = std::move(gstate.alt_path);
+	gstate.alt_path.clear();
+	OpenzlTakeStaged(context, bind_data, path);
+}
+
+// For a small chunk staged both ways: compresses each string column of parts[alt_source] and of the alternative
+// staging, and returns the merge order taking the smaller of each (empty: the alternative wins nowhere). The
+// alternative is part index `alt_index` of the merge.
+static vector<std::pair<size_t, size_t>> OpenzlChooseStringEncodings(const OpenzlCopyBindData &bind_data,
+                                                                     const std::string &source, const std::string &alt,
+                                                                     size_t alt_index) {
+	openzl_bridge::ColumnSplit a, b;
+	if (!openzl_bridge::SplitParquetColumns(source, a, 0) || !openzl_bridge::SplitParquetColumns(alt, b, 0) ||
+	    a.minis.size() != bind_data.alt.columns.size() || b.minis.size() != a.minis.size()) {
+		return {};
+	}
+	const size_t n = a.minis.size();
+	std::vector<size_t> compressed(2 * n), sizes(2 * n);
+	for (size_t i = 0; i < n; i++) {
+		sizes[i] = a.minis[i].size();
+		sizes[n + i] = b.minis[i].size();
+	}
+	openzl_bridge::ParallelFor(2 * n, bind_data.compress_threads, sizes, [&](size_t i) {
+		const auto &split = i < n ? a : b;
+		const size_t f = i % n;
+		compressed[i] = CompressColumnFile(bind_data, split.minis[f], split.has_dictionary[f]).size();
+	});
+	vector<bool> take_alt(n);
+	bool any = false;
+	for (size_t f = 0; f < n; f++) {
+		take_alt[f] = compressed[n + f] < compressed[f];
+		any |= take_alt[f];
+	}
+	if (!any) {
+		return {};
+	}
+	vector<std::pair<size_t, size_t>> order = bind_data.merge_order;
+	if (order.empty()) { // one writer: its columns in order
+		for (size_t i = 0; i < bind_data.parts[0].columns.size(); i++) {
+			order.emplace_back(0, i);
+		}
+	}
+	for (auto &entry : order) {
+		if (entry.first == bind_data.alt_source && take_alt[entry.second]) {
+			entry.first = alt_index;
+		}
+	}
+	return order;
+}
+
 static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data, OpenzlCopyGlobalState &gstate) {
 	for (size_t k = 0; k < bind_data.parts.size(); k++) {
 		bind_data.parquet_copy_function.copy_to_finalize(context, *bind_data.parts[k].bind,
@@ -1408,7 +1535,14 @@ static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data
 	}
 	gstate.parquet_global_states.clear();
 	gstate.current_chunk_open = false;
+	const bool have_alt = gstate.alt_active && gstate.alt_global;
+	if (gstate.alt_global) {
+		bind_data.parquet_copy_function.copy_to_finalize(context, *bind_data.alt.bind, *gstate.alt_global);
+		gstate.alt_global.reset();
+	}
+	gstate.alt_active = false;
 	std::vector<std::string> staged;
+	std::string alt_bytes;
 	std::exception_ptr failed;
 	for (auto &path : gstate.tmp_parquet_paths) {
 		try {
@@ -1417,8 +1551,29 @@ static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data
 			failed = std::current_exception();
 		}
 	}
+	if (!gstate.alt_path.empty()) {
+		auto path = std::move(gstate.alt_path);
+		gstate.alt_path.clear();
+		try {
+			alt_bytes = OpenzlTakeStaged(context, bind_data, path);
+		} catch (...) {
+			failed = std::current_exception();
+		}
+	}
 	if (failed) {
 		std::rethrow_exception(failed);
+	}
+	auto merge_order = bind_data.merge_order;
+	if (have_alt) {
+		try {
+			auto order = OpenzlChooseStringEncodings(bind_data, staged[bind_data.alt_source], alt_bytes, staged.size());
+			if (!order.empty()) {
+				merge_order = std::move(order);
+				staged.push_back(std::move(alt_bytes));
+			}
+		} catch (const openzl_bridge::Error &e) {
+			throw IOException(e.what());
+		}
 	}
 	std::string canonical_bytes;
 	if (staged.size() == 1) {
@@ -1428,7 +1583,7 @@ static void OpenzlEndChunk(ClientContext &context, OpenzlCopyBindData &bind_data
 		for (auto &part : staged) {
 			parts.push_back(&part);
 		}
-		if (!openzl_bridge::MergeParquetColumns(parts, bind_data.merge_order, canonical_bytes)) {
+		if (!openzl_bridge::MergeParquetColumns(parts, merge_order, canonical_bytes)) {
 			throw IOException("openzl: internal error: the string and other columns' staged parquet parts don't line "
 			                  "up (different row groups); set DICTIONARY_SIZE_LIMIT or STRING_DICTIONARY_SIZE_LIMIT 0 "
 			                  "to stage in one writer");
@@ -1539,6 +1694,11 @@ static unique_ptr<GlobalFunctionData> OpenzlCopyInitGlobal(ClientContext &contex
 		result->prepare_parquet_states.push_back(bind_data.parquet_copy_function.copy_to_initialize_global(
 		    context, *part.bind, result->prepare_parquet_paths.back()));
 	}
+	if (bind_data.has_alt) {
+		result->alt_prepare_path = OpenzlBufferFileSystem::GenerateUniquePath();
+		result->alt_prepare_state = bind_data.parquet_copy_function.copy_to_initialize_global(
+		    context, *bind_data.alt.bind, result->alt_prepare_path);
+	}
 	return std::move(result);
 }
 
@@ -1548,6 +1708,9 @@ static unique_ptr<LocalFunctionData> OpenzlCopyInitLocal(ExecutionContext &conte
 	for (auto &part : bind_data.parts) {
 		result->parquet_local_states.push_back(
 		    bind_data.parquet_copy_function.copy_to_initialize_local(context, *part.bind));
+	}
+	if (bind_data.has_alt) {
+		result->alt_local = bind_data.parquet_copy_function.copy_to_initialize_local(context, *bind_data.alt.bind);
 	}
 	return std::move(result);
 }
@@ -1570,28 +1733,46 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 			pq.copy_to_combine(context, *bind_data.parts[k].bind, *gstate.parquet_global_states[k],
 			                   *lstate.parquet_local_states[k]);
 		}
+		if (gstate.alt_active) {
+			pq.copy_to_combine(context, *bind_data.alt.bind, *gstate.alt_global, *lstate.alt_local);
+		}
 		OpenzlEndChunk(context.client, bind_data, gstate);
 		OpenzlStartChunk(context.client, bind_data, gstate);
 		for (size_t k = 0; k < bind_data.parts.size(); k++) {
 			lstate.parquet_local_states[k] = pq.copy_to_initialize_local(context, *bind_data.parts[k].bind);
 		}
+		if (bind_data.has_alt) {
+			lstate.alt_local = pq.copy_to_initialize_local(context, *bind_data.alt.bind);
+		}
 	}
 	gstate.current_chunk_has_rows = true;
-	if (bind_data.parts.size() == 1) {
-		pq.copy_to_sink(context, *bind_data.parts[0].bind, *gstate.parquet_global_states[0],
-		                *lstate.parquet_local_states[0], input);
-		return;
-	}
-	for (size_t k = 0; k < bind_data.parts.size(); k++) {
-		auto &part = bind_data.parts[k];
+	auto sink_columns = [&](const OpenzlCopyBindData::StagingPart &part, GlobalFunctionData &global,
+	                        LocalFunctionData &local) {
+		if (part.columns.size() == input.ColumnCount()) {
+			pq.copy_to_sink(context, *part.bind, global, local, input);
+			return;
+		}
 		DataChunk columns;
 		columns.InitializeEmpty(part.types);
 		for (size_t i = 0; i < part.columns.size(); i++) {
 			columns.data[i].Reference(input.data[part.columns[i]]);
 		}
 		columns.SetCardinality(input.size());
-		pq.copy_to_sink(context, *part.bind, *gstate.parquet_global_states[k], *lstate.parquet_local_states[k],
-		                columns);
+		pq.copy_to_sink(context, *part.bind, global, local, columns);
+	};
+	for (size_t k = 0; k < bind_data.parts.size(); k++) {
+		sink_columns(bind_data.parts[k], *gstate.parquet_global_states[k], *lstate.parquet_local_states[k]);
+	}
+	gstate.current_chunk_rows += input.size();
+	if (gstate.alt_active) {
+		if (gstate.current_chunk_rows >= bind_data.alt_max_rows) {
+			OpenzlDropAlt(context.client, bind_data, gstate);
+		} else {
+			sink_columns(bind_data.alt, *gstate.alt_global, *lstate.alt_local);
+			if (OpenzlStagedBytes(bind_data, gstate) >= kOpenzlAltMaxBytes) {
+				OpenzlDropAlt(context.client, bind_data, gstate);
+			}
+		}
 	}
 }
 
@@ -1602,6 +1783,8 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 // against prepare_parquet_states, so it no longer serializes behind the flush; see OpenzlCopyGlobalState.
 struct OpenzlPreparedBatch : public PreparedBatchData {
 	vector<unique_ptr<PreparedBatchData>> prepared; // per staging part; empty for an empty batch
+	unique_ptr<PreparedBatchData> alt;              // the alternative string staging, if it was active
+	idx_t rows = 0;
 };
 
 static CopyFunctionExecutionMode OpenzlCopyExecutionMode(bool preserve_insertion_order, bool supports_batch_index) {
@@ -1617,6 +1800,16 @@ static unique_ptr<PreparedBatchData> OpenzlCopyPrepareBatch(ClientContext &conte
 	auto result = make_uniq<OpenzlPreparedBatch>();
 	if (!collection || collection->Count() == 0) {
 		return std::move(result);
+	}
+	result->rows = collection->Count();
+	if (bd.has_alt && state.alt_active && collection->Count() < bd.alt_max_rows) {
+		// Prepared ahead of the flushes, so a few batches past a chunk's small-size limit are prepared for nothing.
+		auto columns = make_uniq<ColumnDataCollection>(context, bd.alt.types);
+		for (auto &chunk : collection->Chunks(bd.alt.columns)) {
+			columns->Append(chunk);
+		}
+		result->alt =
+		    bd.parquet_copy_function.prepare_batch(context, *bd.alt.bind, *state.alt_prepare_state, std::move(columns));
 	}
 	if (bd.parts.size() == 1) {
 		result->prepared.push_back(bd.parquet_copy_function.prepare_batch(
@@ -1654,6 +1847,18 @@ static void OpenzlCopyFlushBatch(ClientContext &context, FunctionData &bind_data
 		bind_data.parquet_copy_function.flush_batch(context, *bind_data.parts[k].bind, *gstate.parquet_global_states[k],
 		                                            *batch.prepared[k]);
 	}
+	gstate.current_chunk_rows += batch.rows;
+	if (gstate.alt_active) {
+		if (!batch.alt || gstate.current_chunk_rows >= bind_data.alt_max_rows) {
+			// Not prepared (too large, or prepared while inactive), or the chunk is past the row limit.
+			OpenzlDropAlt(context, bind_data, gstate);
+		} else {
+			bind_data.parquet_copy_function.flush_batch(context, *bind_data.alt.bind, *gstate.alt_global, *batch.alt);
+			if (OpenzlStagedBytes(bind_data, gstate) >= kOpenzlAltMaxBytes) {
+				OpenzlDropAlt(context, bind_data, gstate);
+			}
+		}
+	}
 }
 
 // FILE_SIZE_BYTES: the archive's size so far -- compressed bytes already appended, plus the chunks still being
@@ -1690,6 +1895,10 @@ static void OpenzlCopyCombine(ExecutionContext &context, FunctionData &bind_data
 	for (size_t k = 0; k < bind_data.parts.size(); k++) {
 		bind_data.parquet_copy_function.copy_to_combine(
 		    context, *bind_data.parts[k].bind, *gstate.parquet_global_states[k], *lstate.parquet_local_states[k]);
+	}
+	if (gstate.alt_active && lstate.alt_local) {
+		bind_data.parquet_copy_function.copy_to_combine(context, *bind_data.alt.bind, *gstate.alt_global,
+		                                                *lstate.alt_local);
 	}
 }
 

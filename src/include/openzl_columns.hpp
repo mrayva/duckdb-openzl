@@ -58,7 +58,8 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 
 // Merges parquet files staged from disjoint sets of top-level columns of the same rows into one parquet file. Each
 // part must have the same row groups (same row counts). order[i] = {part, top-level field within that part} gives the
-// merged file's i-th top-level column; every field of every part must appear once. Column chunks are copied as they
+// merged file's i-th top-level column; a field may appear at most once, and a part's fields may be left out (so two
+// parts can hold alternative encodings of the same columns). Column chunks are copied as they
 // are (with their offsets rebased); bloom filters, page indexes and sorting columns are dropped, as
 // SplitParquetColumns drops them. The footer's other fields come from part 0. Returns false -- the caller can't use
 // the parts -- for anything it doesn't handle: mismatched row groups, encryption, a malformed footer.
