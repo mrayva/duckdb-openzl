@@ -441,8 +441,8 @@ bool MergeParquetColumns(const std::vector<const std::string *> &parts,
 		}
 		total_fields += p[k].fields.size();
 	}
-	// Every field of every part exactly once.
-	if (order.size() != total_fields) {
+	// Each field at most once (a part may hold alternatives that are left out).
+	if (order.empty() || order.size() > total_fields) {
 		return false;
 	}
 	{

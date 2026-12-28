@@ -205,3 +205,77 @@ query II
 SELECT count(*), any_value(typeof(geom)) FROM read_openzl('{TEST_DIR}/sd_geo.zl');
 ----
 1000	GEOMETRY('OGC:CRS84')
+
+# A chunk shorter than a full row group can give mostly unique strings a dictionary (5000 rows < the 24576-entry
+# limit), which only makes them larger: such a chunk also stages its strings at the other columns' limit and keeps
+# the smaller encoding per column.
+statement ok
+CREATE TABLE small_mix AS SELECT range AS id, 'symbol_' || range || '_' || md5(range::VARCHAR) AS u, 'code_' || (range % 7) AS c FROM range(5000);
+
+statement ok
+COPY small_mix TO '{TEST_DIR}/sd_small.zl' (FORMAT OPENZL);
+
+query II
+SELECT path_in_schema, bool_or(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_small.zl')
+WHERE path_in_schema IN ('u', 'c') GROUP BY 1 ORDER BY 1;
+----
+c	true
+u	false
+
+query I
+SELECT count(*) FROM (SELECT * FROM small_mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_small.zl'));
+----
+0
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM read_openzl('{TEST_DIR}/sd_small.zl'));
+----
+id,u,c
+
+# Unordered COPY, and a table of only strings (one writer).
+statement ok
+SET preserve_insertion_order = false;
+
+statement ok
+COPY small_mix TO '{TEST_DIR}/sd_small_r.zl' (FORMAT OPENZL);
+
+statement ok
+RESET preserve_insertion_order;
+
+query II
+SELECT bool_or(encodings LIKE '%DICTIONARY%'), (SELECT count(*) FROM (SELECT * FROM small_mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_small_r.zl')))
+FROM parquet_metadata('openzl://{TEST_DIR}/sd_small_r.zl') WHERE path_in_schema = 'u';
+----
+false	0
+
+statement ok
+COPY (SELECT u, c FROM small_mix) TO '{TEST_DIR}/sd_small_strings.zl' (FORMAT OPENZL);
+
+query III
+SELECT path_in_schema, bool_or(encodings LIKE '%DICTIONARY%'), (SELECT count(*) FROM (SELECT u, c FROM small_mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_small_strings.zl')))
+FROM parquet_metadata('openzl://{TEST_DIR}/sd_small_strings.zl') GROUP BY 1 ORDER BY 1;
+----
+c	true	0
+u	false	0
+
+# Mixed cardinalities and NULLs in a small chunk round-trip whichever encoding each column keeps.
+statement ok
+CREATE TABLE small_card AS SELECT range AS id, CASE WHEN range % 9 = 0 THEN NULL ELSE repeat('payload', 6) || (range % 2000) END AS m, ('b' || range)::BLOB AS b FROM range(6000);
+
+statement ok
+COPY small_card TO '{TEST_DIR}/sd_small_card.zl' (FORMAT OPENZL);
+
+query I
+SELECT count(*) FROM (SELECT * FROM small_card EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_small_card.zl'));
+----
+0
+
+# A chunk of full row groups doesn't stage the alternative: strings with a few thousand distinct values keep their
+# dictionary (as in sd_batch above).
+statement ok
+COPY (SELECT range AS id, 'name_' || (range % 3000) AS s FROM range(300000)) TO '{TEST_DIR}/sd_full.zl' (FORMAT OPENZL);
+
+query I
+SELECT bool_and(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_full.zl') WHERE path_in_schema = 's';
+----
+true

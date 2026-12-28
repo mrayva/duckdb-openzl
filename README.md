@@ -769,16 +769,21 @@ merges them back into one file in the table's column order: strings at a fifth o
 default 122880, DuckDB's own default), the rest at the usual one per 120 rows. A table of only strings takes the string
 limit in one writer. 125 NYSE tables loaded since 2026-10-01 (524M rows, 4 threads, best of 3):
 
-| | zstd parquet | v0.2.0 (one limit, 1024) | one limit, 100000 | per type (default) |
-|---|---|---|---|---|
-| size | 6.468GB | 6.255GB (0.967x) | 6.255GB (0.967x) | **5.895GB (0.912x)** |
-| full scans (sum of all tables) | 9.88s | 15.81s | 7.55s | **7.83s** |
-| writes | 109s | 91s | 133s | 108s |
-| smaller than parquet (38 tables of 1MB+) | | 28 | 19 | **34** |
+| | zstd parquet | v0.2.0 (one limit, 1024) | one limit, 100000 | per type | per type, small chunks choose (default) |
+|---|---|---|---|---|---|
+| size | 6.468GB | 6.255GB (0.967x) | 6.255GB (0.967x) | 5.895GB (0.912x) | **5.890GB (0.911x)** |
+| 87 tables under 1MB | 8.43MB | 8.29MB | | 11.78MB | **8.03MB** |
+| full scans (sum of all tables) | 9.88s | 15.81s | 7.55s | 7.83s | 8.02s |
+| writes | 109s | 91s | 133s | 108s | 124s (one table 9s in a rerun, 20s here) |
+| smaller than parquet (38 tables of 1MB+) | | 28 | 19 | 34 | **35** |
+| smaller than parquet (87 tables under 1MB) | | 24 | | 14 | **25** |
 
 The writer has no size check, so a row group with fewer distinct values than the limit gets a dictionary even when every
-value is unique; the proportional limit keeps that to short tails and tiny tables (single-row-group symbol tables grow by
-0.1-0.2MB). Strings that hold numbers can do better plain (one 22M-row table of 16 numeric VARCHAR columns: 196.5MB plain,
+value is unique. In a full row group the proportional limit allows that only for columns with at most a fifth distinct
+values, but a shorter one -- a small table, or a chunk that is a table's tail -- can give mostly unique strings a
+dictionary that only makes them larger. So a chunk with fewer rows than one row group also stages its string columns at
+the other columns' limit, and each string column keeps whichever encoding compresses smaller (the archive's row groups
+are the same either way; tables of full row groups pay nothing). Strings that hold numbers can do better plain (one 22M-row table of 16 numeric VARCHAR columns: 196.5MB plain,
 251.9MB with string dictionaries, zstd parquet 266.2MB): use `STRING_DICTIONARY_SIZE_LIMIT 0` (the same limit as other
 columns) or cast them. An explicit `DICTIONARY_SIZE_LIMIT`, `FIELD_IDS` (numbered per writer) or `ROW_GROUP_SIZE_BYTES`
 (which could cut the two writers' row groups at different rows) keeps one writer and one limit for every column.
