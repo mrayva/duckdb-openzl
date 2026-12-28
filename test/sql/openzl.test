@@ -650,6 +650,47 @@ SELECT regexp_extract(filename, '[^/]+$') AS f, count(*) FROM read_openzl('__TES
 openzl_multi_1.zl	1000
 openzl_multi_2.zl	2000
 
+# Archives of more than 10 chunks keep their insertion order: DuckDB sorts the files a glob expands to by name, so chunk
+# numbers are zero-padded (#chunk=00 .. #chunk=19); unpadded, chunk 10 was read before chunk 2.
+statement ok
+COPY (SELECT range AS id FROM range(40000)) TO '__TEST_DIR__/openzl_order.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 10000, ROW_GROUP_SIZE 2048);
+
+query I
+SELECT openzl_chunk_count('__TEST_DIR__/openzl_order.zl');
+----
+20
+
+statement ok
+CREATE TABLE openzl_order AS SELECT id, regexp_extract(filename, '#chunk=.*$') AS chunk FROM read_openzl('__TEST_DIR__/openzl_order.zl', filename := true);
+
+query I
+SELECT count(*) FROM openzl_order WHERE id <> rowid;
+----
+0
+
+query III
+SELECT chunk, min(id), count(*) FROM openzl_order GROUP BY chunk ORDER BY chunk LIMIT 3 OFFSET 9;
+----
+#chunk=09	18432	2048
+#chunk=10	20480	2048
+#chunk=11	22528	2048
+
+query II
+SELECT count(*), max(id) FROM read_openzl('__TEST_DIR__/openzl_order.zl') WHERE id >= 20480 AND id < 22528;
+----
+2048	22527
+
+# A single chunk addressed by its unpadded number still opens.
+query II
+SELECT count(*), min(id) FROM read_parquet('openzl://__TEST_DIR__/openzl_order.zl#chunk=5');
+----
+2048	10240
+
+query II
+SELECT count(*), min(id) FROM read_parquet('openzl://__TEST_DIR__/openzl_order.zl#chunk=05');
+----
+2048	10240
+
 statement ok
 COPY (SELECT range AS a, range % 2 AS day FROM range(3000)) TO 'openzl://__TEST_DIR__/openzl_hive' (FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, PARTITION_BY (day));
 
