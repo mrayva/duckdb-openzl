@@ -1,0 +1,207 @@
+# name: test/sql/openzl_string_dictionary.test
+# description: COPY ... FORMAT OPENZL stages string columns with their own (higher) dictionary limit
+# group: [sql]
+
+require openzl
+
+require parquet
+
+# Mixed columns, in an interleaved order: strings (moderate cardinality: 3000 distinct values, above the automatic
+# limit of 1024 per 122880-row group), a BLOB, numbers, a struct, a list, NULLs.
+statement ok
+CREATE TABLE mix AS SELECT
+    range AS id,
+    'name_' || (range % 3000) AS s,
+    (range % 3000) * 7 AS n,
+    CASE WHEN range % 11 = 0 THEN NULL ELSE 'city_' || (range % 2500) END AS s_null,
+    ('blob' || (range % 1500))::BLOB AS b,
+    (range % 4999) / 7.0 AS d,
+    {'k': range % 50, 'v': 'tag_' || (range % 40)} AS st,
+    [range % 5, range % 7] AS l
+FROM range(300000);
+
+# Ordered batch COPY (insertion order preserved), several chunks.
+statement ok
+COPY mix TO '{TEST_DIR}/sd_batch.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 2000000);
+
+query I
+SELECT openzl_chunk_count('{TEST_DIR}/sd_batch.zl') > 1;
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT * FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_batch.zl'));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_openzl('{TEST_DIR}/sd_batch.zl') EXCEPT ALL SELECT * FROM mix);
+----
+0
+
+# Column order and names are the table's.
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM read_openzl('{TEST_DIR}/sd_batch.zl'));
+----
+id,s,n,s_null,b,d,st,l
+
+# Insertion order kept.
+query I
+SELECT count(*) FROM (SELECT id, row_number() OVER () - 1 AS rn FROM read_openzl('{TEST_DIR}/sd_batch.zl')) WHERE id <> rn;
+----
+0
+
+# The string columns have dictionary pages; the numeric ones don't.
+query II
+SELECT path_in_schema, bool_or(encodings LIKE '%DICTIONARY%')
+FROM parquet_metadata('openzl://{TEST_DIR}/sd_batch.zl#chunk=0')
+WHERE path_in_schema IN ('s', 's_null', 'b', 'id', 'n', 'd')
+GROUP BY 1 ORDER BY 1;
+----
+b	true
+d	false
+id	false
+n	false
+s	true
+s_null	true
+
+# Regular (unordered) COPY: the writers' row groups line up by row count too.
+statement ok
+SET preserve_insertion_order = false;
+
+statement ok
+COPY mix TO '{TEST_DIR}/sd_regular.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 2000000);
+
+statement ok
+RESET preserve_insertion_order;
+
+query I
+SELECT count(*) FROM (SELECT * FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_regular.zl'));
+----
+0
+
+query I
+SELECT count(*) FROM read_openzl('{TEST_DIR}/sd_regular.zl');
+----
+300000
+
+# Filters, projections and row-group statistics work on the merged file.
+query II
+SELECT count(*), sum(n) FROM read_openzl('{TEST_DIR}/sd_batch.zl') WHERE s = 'name_42';
+----
+100	29400
+
+query I
+SELECT count(*) FROM read_openzl('{TEST_DIR}/sd_batch.zl') WHERE id BETWEEN 1000 AND 1999 AND s_null IS NULL;
+----
+91
+
+# STRING_DICTIONARY_SIZE_LIMIT 0: one writer, the automatic limit for every column (strings stay plain here).
+statement ok
+COPY mix TO '{TEST_DIR}/sd_off.zl' (FORMAT OPENZL, STRING_DICTIONARY_SIZE_LIMIT 0);
+
+query I
+SELECT bool_or(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_off.zl#chunk=0')
+WHERE path_in_schema = 's';
+----
+false
+
+query I
+SELECT count(*) FROM (SELECT * FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_off.zl'));
+----
+0
+
+# An explicit DICTIONARY_SIZE_LIMIT applies to every column (no split).
+statement ok
+COPY mix TO '{TEST_DIR}/sd_explicit.zl' (FORMAT OPENZL, DICTIONARY_SIZE_LIMIT 100);
+
+query I
+SELECT bool_or(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_explicit.zl#chunk=0')
+WHERE path_in_schema = 's';
+----
+false
+
+# The setting works like the option.
+statement ok
+SET openzl_string_dictionary_size_limit = 0;
+
+statement ok
+COPY mix TO '{TEST_DIR}/sd_setting.zl' (FORMAT OPENZL);
+
+statement ok
+RESET openzl_string_dictionary_size_limit;
+
+query I
+SELECT bool_or(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_setting.zl#chunk=0')
+WHERE path_in_schema = 's';
+----
+false
+
+# All-string table: one writer, with the string limit.
+statement ok
+COPY (SELECT s, s_null FROM mix) TO '{TEST_DIR}/sd_strings.zl' (FORMAT OPENZL);
+
+query I
+SELECT bool_and(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_strings.zl#chunk=0');
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT s, s_null FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_strings.zl'));
+----
+0
+
+# No string columns: unchanged.
+statement ok
+COPY (SELECT id, n, d FROM mix) TO '{TEST_DIR}/sd_numbers.zl' (FORMAT OPENZL);
+
+query I
+SELECT count(*) FROM (SELECT id, n, d FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_numbers.zl'));
+----
+0
+
+# FIELD_IDS keeps one writer (ids are numbered per writer).
+statement ok
+COPY mix TO '{TEST_DIR}/sd_fieldids.zl' (FORMAT OPENZL, FIELD_IDS 'auto');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_fieldids.zl'));
+----
+0
+
+# Empty table with mixed columns.
+statement ok
+COPY (SELECT * FROM mix LIMIT 0) TO '{TEST_DIR}/sd_empty.zl' (FORMAT OPENZL);
+
+query I
+SELECT count(*) FROM read_openzl('{TEST_DIR}/sd_empty.zl');
+----
+0
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM read_openzl('{TEST_DIR}/sd_empty.zl'));
+----
+id,s,n,s_null,b,d,st,l
+
+# A negative limit is rejected.
+statement error
+COPY mix TO '{TEST_DIR}/sd_bad.zl' (FORMAT OPENZL, STRING_DICTIONARY_SIZE_LIMIT -2);
+----
+STRING_DICTIONARY_SIZE_LIMIT must be >= -1
+
+# Key-value metadata a non-string part writes (DuckDB's "geo" entry for GEOMETRY columns) survives the merge.
+statement ok
+CREATE TABLE g AS SELECT range AS id, 'n' || (range % 50) AS s, 'POINT(1 2)'::GEOMETRY AS geom FROM range(1000);
+
+statement ok
+COPY g TO '{TEST_DIR}/sd_geo.zl' (FORMAT OPENZL);
+
+query I
+SELECT count(*) FROM parquet_kv_metadata('openzl://{TEST_DIR}/sd_geo.zl#chunk=0') WHERE key = 'geo';
+----
+1
+
+query II
+SELECT count(*), any_value(typeof(geom)) FROM read_openzl('{TEST_DIR}/sd_geo.zl');
+----
+1000	GEOMETRY('OGC:CRS84')

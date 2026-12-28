@@ -303,8 +303,8 @@ private:
 
 // Parquet thrift field ids used below.
 namespace fmd { // FileMetaData
-constexpr int16_t SCHEMA = 2, NUM_ROWS = 3, ROW_GROUPS = 4, COLUMN_ORDERS = 7, ENCRYPTION_ALGORITHM = 8,
-                  FOOTER_SIGNING_KEY = 9;
+constexpr int16_t SCHEMA = 2, NUM_ROWS = 3, ROW_GROUPS = 4, KEY_VALUE_METADATA = 5, COLUMN_ORDERS = 7,
+                  ENCRYPTION_ALGORITHM = 8, FOOTER_SIGNING_KEY = 9;
 }
 namespace se { // SchemaElement
 constexpr int16_t NUM_CHILDREN = 5;
@@ -342,6 +342,282 @@ uint64_t GetU64(const std::string &s, size_t at) {
 }
 
 } // namespace
+
+namespace {
+// A top-level field of a parquet schema: its subtree in the depth-first schema list and its leaves (column chunks).
+struct SchemaField {
+	size_t schema_begin, schema_end; // [begin, end) in the schema list
+	size_t leaf_begin, leaf_end;     // [begin, end) among the leaves
+};
+
+// Parses a parquet file's footer. False if it isn't a plain (unencrypted) parquet file with a footer.
+bool ReadParquetFooter(const std::string &parquet, TValue &meta, size_t &footer_start) {
+	const size_t n = parquet.size();
+	if (n < 12 || parquet.compare(0, 4, "PAR1") != 0 || parquet.compare(n - 4, 4, "PAR1") != 0) {
+		return false;
+	}
+	uint32_t footer_len = 0;
+	memcpy(&footer_len, parquet.data() + n - 8, 4); // little-endian hosts only, like the rest of the bridge
+	if (footer_len == 0 || footer_len > n - 12) {
+		return false;
+	}
+	footer_start = n - 8 - footer_len;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(parquet.data()) + footer_start, footer_len);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	return !meta.Field(fmd::ENCRYPTION_ALGORITHM) && !meta.Field(fmd::FOOTER_SIGNING_KEY);
+}
+
+// The top-level fields of a depth-first schema list (root first). False if the list is malformed.
+bool SchemaFields(const TValue &schema, std::vector<SchemaField> &fields, size_t &n_leaves) {
+	fields.clear();
+	n_leaves = 0;
+	if (schema.type != CT_LIST || schema.elems.size() < 2) {
+		return false;
+	}
+	auto root_children = const_cast<TValue &>(schema.elems[0]).Field(se::NUM_CHILDREN);
+	if (!root_children || root_children->i <= 0) {
+		return false;
+	}
+	size_t pos = 1;
+	for (int64_t f = 0; f < root_children->i; f++) {
+		SchemaField field {pos, pos, n_leaves, n_leaves};
+		size_t pending = 1; // schema elements still to visit in this subtree
+		while (pending > 0) {
+			if (pos >= schema.elems.size()) {
+				return false;
+			}
+			auto nc = const_cast<TValue &>(schema.elems[pos]).Field(se::NUM_CHILDREN);
+			const int64_t children = nc ? nc->i : 0;
+			if (children < 0 || children > 100000) {
+				return false;
+			}
+			pending--;
+			if (children == 0) {
+				n_leaves++;
+			} else {
+				pending += static_cast<size_t>(children);
+			}
+			pos++;
+		}
+		field.schema_end = pos;
+		field.leaf_end = n_leaves;
+		fields.push_back(field);
+	}
+	return pos == schema.elems.size() && n_leaves > 0;
+}
+} // namespace
+
+bool MergeParquetColumns(const std::vector<const std::string *> &parts,
+                         const std::vector<std::pair<size_t, size_t>> &order, std::string &out) {
+	struct Part {
+		TValue meta;
+		size_t footer_start = 0;
+		std::vector<SchemaField> fields;
+		size_t n_leaves = 0;
+		TValue *schema = nullptr;
+		TValue *row_groups = nullptr;
+	};
+	if (parts.empty()) {
+		return false;
+	}
+	std::vector<Part> p(parts.size());
+	size_t total_fields = 0;
+	for (size_t k = 0; k < parts.size(); k++) {
+		if (!ReadParquetFooter(*parts[k], p[k].meta, p[k].footer_start)) {
+			return false;
+		}
+		p[k].schema = p[k].meta.Field(fmd::SCHEMA);
+		p[k].row_groups = p[k].meta.Field(fmd::ROW_GROUPS);
+		if (!p[k].schema || !p[k].row_groups || p[k].row_groups->type != CT_LIST ||
+		    !SchemaFields(*p[k].schema, p[k].fields, p[k].n_leaves)) {
+			return false;
+		}
+		if (p[k].row_groups->elems.size() != p[0].row_groups->elems.size()) {
+			return false;
+		}
+		total_fields += p[k].fields.size();
+	}
+	// Every field of every part exactly once.
+	if (order.size() != total_fields) {
+		return false;
+	}
+	{
+		std::vector<std::vector<char>> seen(parts.size());
+		for (size_t k = 0; k < parts.size(); k++) {
+			seen[k].assign(p[k].fields.size(), 0);
+		}
+		for (auto &o : order) {
+			if (o.first >= parts.size() || o.second >= p[o.first].fields.size() || seen[o.first][o.second]) {
+				return false;
+			}
+			seen[o.first][o.second] = 1;
+		}
+	}
+	const size_t n_groups = p[0].row_groups->elems.size();
+	std::string merged = "PAR1";
+	TValue groups;
+	groups.type = CT_LIST;
+	groups.elem_type = CT_STRUCT;
+	for (size_t r = 0; r < n_groups; r++) {
+		auto rows0 = p[0].row_groups->elems[r].Field(rg::NUM_ROWS);
+		for (size_t k = 0; k < parts.size(); k++) {
+			auto rows = p[k].row_groups->elems[r].Field(rg::NUM_ROWS);
+			auto cols = p[k].row_groups->elems[r].Field(rg::COLUMNS);
+			if (!rows || !rows0 || rows->i != rows0->i || !cols || cols->elems.size() != p[k].n_leaves) {
+				return false;
+			}
+		}
+		// The row group's other fields (num_rows, ordinal) from part 0.
+		TValue group;
+		group.type = p[0].row_groups->elems[r].type;
+		for (const auto &f : p[0].row_groups->elems[r].fields) {
+			if (f.first == rg::COLUMNS) {
+				TValue cols;
+				cols.type = f.second.type;
+				cols.elem_type = f.second.elem_type;
+				group.fields.emplace_back(f.first, std::move(cols));
+			} else {
+				group.fields.push_back(f);
+			}
+		}
+		auto out_cols = group.Field(rg::COLUMNS);
+		int64_t byte_size = 0, compressed_size = 0;
+		const uint64_t first_start = merged.size();
+		for (auto &o : order) {
+			auto &part = p[o.first];
+			const std::string &bytes = *parts[o.first];
+			const SchemaField &field = part.fields[o.second];
+			auto cols = part.row_groups->elems[r].Field(rg::COLUMNS);
+			for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
+				TValue chunk = cols->elems[leaf];
+				if (chunk.Field(cc::FILE_PATH) || chunk.Field(cc::CRYPTO) || chunk.Field(cc::ENCRYPTED_METADATA)) {
+					return false;
+				}
+				auto md = chunk.Field(cc::META_DATA);
+				if (!md) {
+					return false;
+				}
+				auto dpo = md->Field(cmd::DATA_PAGE_OFFSET);
+				auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+				auto tcs = md->Field(cmd::TOTAL_COMPRESSED_SIZE);
+				if (!dpo || !tcs || tcs->i < 0) {
+					return false;
+				}
+				const int64_t start = (dio && dio->i > 0 && dio->i < dpo->i) ? dio->i : dpo->i;
+				if (start < 4 || static_cast<uint64_t>(start) + static_cast<uint64_t>(tcs->i) > part.footer_start) {
+					return false;
+				}
+				const int64_t shift = static_cast<int64_t>(merged.size()) - start;
+				merged.append(bytes, static_cast<size_t>(start), static_cast<size_t>(tcs->i));
+				for (int16_t id : {cmd::DATA_PAGE_OFFSET, cmd::DICTIONARY_PAGE_OFFSET, cmd::INDEX_PAGE_OFFSET}) {
+					if (auto f = md->Field(id)) {
+						if (f->i > 0) {
+							f->i += shift;
+						}
+					}
+				}
+				md->Remove(cmd::BLOOM_FILTER_OFFSET);
+				md->Remove(cmd::BLOOM_FILTER_LENGTH);
+				if (auto f = chunk.Field(cc::FILE_OFFSET)) {
+					if (f->i > 0) {
+						f->i += shift;
+					}
+				}
+				for (int16_t id : {cc::OFFSET_INDEX_OFFSET, cc::OFFSET_INDEX_LENGTH, cc::COLUMN_INDEX_OFFSET,
+				                   cc::COLUMN_INDEX_LENGTH}) {
+					chunk.Remove(id);
+				}
+				auto tus = md->Field(cmd::TOTAL_UNCOMPRESSED_SIZE);
+				byte_size += tus ? tus->i : tcs->i;
+				compressed_size += tcs->i;
+				out_cols->elems.push_back(std::move(chunk));
+			}
+		}
+		group.Remove(rg::SORTING_COLUMNS);
+		group.SetInt(rg::TOTAL_BYTE_SIZE, CT_I64, byte_size);
+		if (group.Field(rg::FILE_OFFSET)) {
+			group.SetInt(rg::FILE_OFFSET, CT_I64, static_cast<int64_t>(first_start));
+		}
+		if (group.Field(rg::TOTAL_COMPRESSED_SIZE)) {
+			group.SetInt(rg::TOTAL_COMPRESSED_SIZE, CT_I64, compressed_size);
+		}
+		groups.elems.push_back(std::move(group));
+	}
+	// Footer: part 0's, with the merged schema, row groups and column orders.
+	TValue meta = p[0].meta;
+	auto schema = meta.Field(fmd::SCHEMA);
+	TValue root = p[0].schema->elems[0];
+	root.SetInt(se::NUM_CHILDREN, CT_I32, static_cast<int64_t>(order.size()));
+	schema->elems.clear();
+	schema->elems.push_back(std::move(root));
+	bool all_orders = true;
+	for (auto &part : p) {
+		auto mo = part.meta.Field(fmd::COLUMN_ORDERS);
+		all_orders &= mo != nullptr && mo->elems.size() == part.n_leaves;
+	}
+	TValue column_orders;
+	if (all_orders) {
+		column_orders = *p[0].meta.Field(fmd::COLUMN_ORDERS);
+		column_orders.elems.clear();
+	}
+	for (auto &o : order) {
+		auto &part = p[o.first];
+		const SchemaField &field = part.fields[o.second];
+		for (size_t e = field.schema_begin; e < field.schema_end; e++) {
+			schema->elems.push_back(part.schema->elems[e]);
+		}
+		if (all_orders) {
+			auto mo = part.meta.Field(fmd::COLUMN_ORDERS);
+			for (size_t leaf = field.leaf_begin; leaf < field.leaf_end; leaf++) {
+				column_orders.elems.push_back(mo->elems[leaf]);
+			}
+		}
+	}
+	*meta.Field(fmd::ROW_GROUPS) = std::move(groups);
+	// Key-value metadata: part 0's, plus any key only a later part has (DuckDB's per-column entries, such as "geo"
+	// for GEOMETRY columns, are written only by the part holding those columns).
+	for (size_t k = 1; k < p.size(); k++) {
+		auto kv = p[k].meta.Field(fmd::KEY_VALUE_METADATA);
+		if (!kv || kv->type != CT_LIST) {
+			continue;
+		}
+		auto out_kv = meta.Field(fmd::KEY_VALUE_METADATA);
+		if (!out_kv) {
+			meta.fields.emplace_back(fmd::KEY_VALUE_METADATA, *kv);
+			std::sort(meta.fields.begin(), meta.fields.end(),
+			          [](const TField &a, const TField &b) { return a.first < b.first; });
+			continue;
+		}
+		for (auto &entry : kv->elems) {
+			auto key = const_cast<TValue &>(entry).Field(1);
+			bool present = false;
+			for (auto &existing : out_kv->elems) {
+				auto existing_key = existing.Field(1);
+				present |= key && existing_key && existing_key->bin == key->bin;
+			}
+			if (!present) {
+				out_kv->elems.push_back(entry);
+			}
+		}
+	}
+	if (all_orders) {
+		*meta.Field(fmd::COLUMN_ORDERS) = std::move(column_orders);
+	} else {
+		meta.Remove(fmd::COLUMN_ORDERS);
+	}
+	TWriter writer;
+	writer.WriteStruct(meta);
+	merged += writer.out;
+	const uint32_t len = static_cast<uint32_t>(writer.out.size());
+	merged.append(reinterpret_cast<const char *>(&len), 4);
+	merged += "PAR1";
+	out = std::move(merged);
+	return true;
+}
 
 bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t column_frame_bytes) {
 	const size_t n = parquet.size();
