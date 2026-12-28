@@ -18,6 +18,9 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "openzl_train_bridge.hpp"
 
 #include "duckdb.hpp"
@@ -262,27 +265,25 @@ static unique_ptr<TableRef> ReadOpenzlBindReplace(ClientContext &context, TableF
 	} else {
 		paths.push_back(arg.ToString());
 	}
-	string list;
+	// read_parquet(['openzl://...', ...], <named options>), built directly: going through SQL text and the parser cost
+	// about 70us a query, half the cost of a count(*) on a small archive.
+	vector<Value> full_paths;
 	for (auto &p : paths) {
-		const string full = StringUtil::StartsWith(p, "openzl://") ? p : "openzl://" + p;
-		list += (list.empty() ? "" : ", ") + KeywordHelper::WriteQuoted(full, '\'');
+		full_paths.emplace_back(StringUtil::StartsWith(p, "openzl://") ? p : "openzl://" + p);
 	}
-	string sql = "SELECT * FROM read_parquet([" + list + "]";
+	vector<FunctionArgument> children;
+	children.emplace_back(ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(full_paths))));
 	for (auto &kv : input.named_parameters) {
 		if (kv.second.IsNull()) {
 			continue; // not given (keyword-only parameters default to NULL)
 		}
-		sql += ", " + KeywordHelper::WriteOptionallyQuoted(kv.first.GetIdentifierName()) +
-		       " := " + kv.second.ToSQLString();
+		auto value = ConstantExpression::FromValue(kv.second);
+		value->SetAlias(kv.first);
+		children.emplace_back(kv.first, std::move(value));
 	}
-	sql += ")";
-	Parser parser(context);
-	parser.ParseQuery(sql);
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InternalException("read_openzl: could not build the read_parquet query");
-	}
-	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
-	return make_uniq<SubqueryRef>(std::move(select));
+	auto ref = make_uniq<TableFunctionRef>();
+	ref->function = make_uniq<FunctionExpression>("read_parquet", std::move(children));
+	return std::move(ref);
 }
 
 static TableFunctionSet GetReadOpenzlFunctions() {
@@ -891,6 +892,10 @@ struct OpenzlCopyGlobalState : public GlobalFunctionData {
 	// use the non-parallel COPY sink), except the very first init.
 	idx_t chunk_index = 0;
 	bool current_chunk_open = false;
+	// Whether the open chunk has rows: a chunk is only rotated out once it has some. A fresh parquet writer has
+	// already staged its 4-byte header, so with a CHUNK_SIZE_BYTES that small the first write used to rotate out an
+	// empty chunk.
+	bool current_chunk_has_rows = false;
 	// Chunks being compressed in the background, appended to the archive in order.
 	struct PendingChunk {
 		std::future<std::string> frame;
@@ -1235,6 +1240,7 @@ static void OpenzlStartChunk(ClientContext &context, OpenzlCopyBindData &bind_da
 		    context, *bind_data.parts[k].bind, gstate.tmp_parquet_paths[k]));
 	}
 	gstate.current_chunk_open = true;
+	gstate.current_chunk_has_rows = false;
 }
 
 // Compresses one staged chunk; with FALLBACK_TO_GENERIC a failing trained compressor is retried with the generic graph.
@@ -1555,7 +1561,11 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 	// Sinking is single-threaded (see OpenzlCopyGlobalState), so swapping the
 	// parquet global/local state here is safe.
 	auto &pq = bind_data.parquet_copy_function;
-	if (bind_data.chunk_size_bytes > 0 && OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
+	if (input.size() == 0) {
+		return;
+	}
+	if (bind_data.chunk_size_bytes > 0 && gstate.current_chunk_has_rows &&
+	    OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
 		for (size_t k = 0; k < bind_data.parts.size(); k++) {
 			pq.copy_to_combine(context, *bind_data.parts[k].bind, *gstate.parquet_global_states[k],
 			                   *lstate.parquet_local_states[k]);
@@ -1566,6 +1576,7 @@ static void OpenzlCopySink(ExecutionContext &context, FunctionData &bind_data_p,
 			lstate.parquet_local_states[k] = pq.copy_to_initialize_local(context, *bind_data.parts[k].bind);
 		}
 	}
+	gstate.current_chunk_has_rows = true;
 	if (bind_data.parts.size() == 1) {
 		pq.copy_to_sink(context, *bind_data.parts[0].bind, *gstate.parquet_global_states[0],
 		                *lstate.parquet_local_states[0], input);
@@ -1633,10 +1644,12 @@ static void OpenzlCopyFlushBatch(ClientContext &context, FunctionData &bind_data
 	if (batch.prepared.empty()) {
 		return;
 	}
-	if (bind_data.chunk_size_bytes > 0 && OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
+	if (bind_data.chunk_size_bytes > 0 && gstate.current_chunk_has_rows &&
+	    OpenzlStagedBytes(bind_data, gstate) >= bind_data.chunk_size_bytes) {
 		OpenzlEndChunk(context, bind_data, gstate);
 		OpenzlStartChunk(context, bind_data, gstate);
 	}
+	gstate.current_chunk_has_rows = true;
 	for (size_t k = 0; k < bind_data.parts.size(); k++) {
 		bind_data.parquet_copy_function.flush_batch(context, *bind_data.parts[k].bind, *gstate.parquet_global_states[k],
 		                                            *batch.prepared[k]);
