@@ -1502,8 +1502,14 @@ vector<OpenFileInfo> OpenzlFileSystem::Glob(const string &path, FileOpener *open
 			return info;
 		};
 		if (chunked && ranges.size() > 1) {
+			// DuckDB sorts a glob's files by name, so chunk numbers are zero-padded to the width of the largest one
+			// (#chunk=00 .. #chunk=39): unpadded, chunk 10 sorted before chunk 2 and archives of more than 10 chunks
+			// lost their insertion order. Archives of up to 10 chunks keep their unpadded names.
+			const size_t width = std::to_string(ranges.size() - 1).size();
 			for (idx_t i = 0; i < ranges.size(); i++) {
-				result.push_back(with_footer(zl_path + "#chunk=" + std::to_string(i), ranges[i]));
+				string number = std::to_string(i);
+				number.insert(0, width - number.size(), '0');
+				result.push_back(with_footer(zl_path + "#chunk=" + number, ranges[i]));
 			}
 		} else if (chunked) {
 			result.push_back(with_footer(zl_path, ranges[0]));

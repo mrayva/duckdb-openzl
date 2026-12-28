@@ -623,8 +623,10 @@ COPY t TO 's3://bucket/t.zl' (FORMAT OPENZL);                                  -
 ```
 
 Pass-through options: `hive_partitioning`, `filename`, `union_by_name`, `file_row_number`, `hive_types_autocast`,
-`binary_as_string`. For a chunked archive, `filename` names the chunk (`<archive>#chunk=N`). Reading one chunk of a remote
-archive fetches only the container's head, trailer and index (three small range reads) plus that chunk's bytes.
+`binary_as_string`. For a chunked archive, `filename` names the chunk (`<archive>#chunk=N`, zero-padded to the width
+of the last chunk's number -- `#chunk=00` .. `#chunk=39` for 40 chunks -- so DuckDB, which sorts the files it expands by
+name, reads them in archive order). Reading one chunk of a remote archive fetches only the container's head, trailer
+and index (three small range reads) plus that chunk's bytes.
 
 **Remote reads** (after v0.1.0). What a remote read does differently:
 - The archive's head and its last 1MiB (trailer, index and, usually, every chunk footer) come in one parallel request
