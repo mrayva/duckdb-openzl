@@ -75,6 +75,9 @@ struct OpenzlChunkData {
 	void ReadBundle(char *out, uint64_t n, uint64_t location);
 	// Fetches and decompresses column (mini) `column` of the bundle if no other read has; returns it.
 	std::shared_ptr<const openzl_bridge::Bytes> LoadColumn(size_t column);
+	// Remote: fetches and decompresses several columns (minis) at once, with their read-ahead frames. Frames that lie
+	// close together in the archive come in one range, and every range in parallel parts (see ReadBundle).
+	void LoadColumns(const std::vector<size_t> &columns);
 	// Decompresses `frame` as column `column` and keeps it (the caller holds that column's lock).
 	std::shared_ptr<const openzl_bridge::Bytes> StoreColumn(size_t column, const string &frame);
 	// Decompressed bytes this chunk holds (whole chunk or columns), for the cross-query cache.

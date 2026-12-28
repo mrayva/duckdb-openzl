@@ -82,6 +82,9 @@ struct OpenzlArchiveHeads {
 	};
 	std::vector<std::shared_ptr<const Parsed>> parsed;
 	std::vector<char> parsing; // a prefetch is parsing this chunk's header
+	// One past the highest chunk a scan has started reading. Several scan threads read consecutive chunks at once,
+	// so the chunk after the one starting is usually starting too: prefetches go to the first chunks past this.
+	size_t frontier = 0;
 };
 
 namespace {
@@ -110,8 +113,9 @@ struct ChunkLru {
 	std::list<std::pair<std::shared_ptr<OpenzlChunkData>, uint64_t>> order;
 };
 ChunkLru &Lru() {
-	static ChunkLru lru;
-	return lru;
+	// Never destroyed: its chunks hold source file handles (see ArchiveCache).
+	static auto *lru = new ChunkLru();
+	return *lru;
 }
 void LruTrim(ChunkLru &lru) {
 	while (lru.bytes > lru.budget && !lru.order.empty()) {
@@ -150,13 +154,16 @@ struct ArchiveCacheEntry {
 	int64_t size = -1;
 	int64_t mtime = -1;
 };
+// The process-wide caches below are allocated once and never destroyed (like FetchPool): at exit their entries would
+// otherwise be destroyed after other extensions' statics, and a cached remote archive holds an httpfs file handle
+// whose destructor then waits on a mutex httpfs has already torn down (a hang at exit, seen under AddressSanitizer).
 std::mutex &ArchiveCacheMutex() {
-	static std::mutex m;
-	return m;
+	static auto *m = new std::mutex();
+	return *m;
 }
 std::unordered_map<string, ArchiveCacheEntry> &ArchiveCache() {
-	static std::unordered_map<string, ArchiveCacheEntry> cache;
-	return cache;
+	static auto *cache = new std::unordered_map<string, ArchiveCacheEntry>();
+	return *cache;
 }
 
 // One parsed container index per archive (keyed by path, size and mtime), shared by Glob() and every chunk open:
@@ -184,12 +191,12 @@ constexpr size_t kHeadPrefetchChunks = 8;
 constexpr uint64_t kHeadPrefetchMaxHeldBytes = 4ULL << 20;
 constexpr size_t kArchiveIndexCacheEntries = 256;
 std::mutex &ArchiveIndexMutex() {
-	static std::mutex m;
-	return m;
+	static auto *m = new std::mutex();
+	return *m;
 }
 std::unordered_map<string, std::shared_ptr<const ArchiveIndex>> &ArchiveIndexCache() {
-	static std::unordered_map<string, std::shared_ptr<const ArchiveIndex>> cache;
-	return cache;
+	static auto *cache = new std::unordered_map<string, std::shared_ptr<const ArchiveIndex>>();
+	return *cache;
 }
 
 // Runs work(i) for i in [0, n) on the remote fetch pool (defined below).
@@ -547,13 +554,40 @@ namespace {
 void RunFetches(size_t n, const std::function<void(size_t)> &work) {
 	FetchPool::Get().Run(n, work);
 }
+
+// Remote: most bytes one request fetches. A longer read is cut into equal parts fetched in parallel: one connection
+// to object storage delivers well under its bandwidth (S3: roughly 50-100MB/s per GET), so a scan reading 8MiB of
+// one column in one request waited on one connection. About the size of a parquet row-group read.
+constexpr uint64_t kRemotePartBytes = 2ULL << 20;
+// Remote: two frames needed at once merge into one fetch when at most this many bytes (of frames nobody needs now)
+// lie between them.
+constexpr uint64_t kCoalesceGapBytes = 64ULL << 10;
+
+// Reads [location, location + n) of a remote source into `out`, in parallel parts of at most kRemotePartBytes.
+void ReadRemoteParts(FileHandle &src, char *out, uint64_t n, uint64_t location) {
+	const uint64_t parts = n <= kRemotePartBytes ? 1 : (n + kRemotePartBytes - 1) / kRemotePartBytes;
+	if (parts <= 1) {
+		if (n) {
+			src.Read(out, n, location);
+		}
+		return;
+	}
+	const uint64_t each = (n + parts - 1) / parts;
+	FetchPool::Get().Run(parts, [&](size_t i) {
+		const uint64_t start = i * each;
+		if (start < n) {
+			src.Read(out + start, std::min(each, n - start), location + start);
+		}
+	});
+}
 } // namespace
 
 namespace {
 // Cross-chunk frame prefetch: most bytes waiting per archive (fetched or in flight, not yet taken), and how far ahead.
 constexpr uint64_t kFramePrefetchMaxHeldBytes = 32ULL << 20;
-// Columns one read of a chunk may touch for the chunk to still prefetch the next one's frames. On a range server with
-// 20ms per request, prefetching sped up one- and two-column scans by 7-15% and slowed a 30-column scan by 4%.
+// Columns one read of a chunk may touch for the chunk to still prefetch the next chunks' frames. On a range server with
+// 20ms per request, prefetching sped up one- and two-column scans by 7-15% and slowed a 30-column scan by 4%; merged
+// into a few requests per chunk, it still left the 30-column scan no faster.
 constexpr size_t kFramePrefetchMaxLeaves = 8;
 
 // Drops the oldest finished prefetches until `need` more bytes fit; false if they don't (in-flight ones can't go).
@@ -576,39 +610,83 @@ bool MakeAheadRoom(OpenzlArchiveHeads &heads, uint64_t need) {
 	return heads.ahead_bytes + need <= kFramePrefetchMaxHeldBytes;
 }
 
-// Fetches, in the background, chunk `chunk`'s frames of parquet leaf `leaf`: the first run of them that one request
-// covers (contiguous, up to kReadAheadBytes). Called when a scan starts reading that leaf in the chunk before, so the
-// next chunk's frames are on their way while this one decompresses. A chunk the scan then skips costs bytes, not time.
-void PrefetchNextFrames(const std::shared_ptr<OpenzlArchiveHeads> &heads_ptr, size_t chunk, uint64_t leaf) {
+void PrefetchNextFrames(const std::shared_ptr<OpenzlArchiveHeads> &heads_ptr, size_t chunk,
+                        std::vector<uint64_t> leaves_in);
+
+// Chunks prefetched past the frontier (see OpenzlArchiveHeads::frontier).
+constexpr size_t kFramePrefetchChunksAhead = 2;
+
+// Chunk `chunk` starts reading `leaves`: prefetch those leaves' frames in the next chunks no scan has started yet.
+void PrefetchAhead(const std::shared_ptr<OpenzlArchiveHeads> &heads_ptr, size_t chunk,
+                   const std::vector<uint64_t> &leaves) {
+	size_t first;
+	{
+		std::lock_guard<std::mutex> guard(heads_ptr->lock);
+		heads_ptr->frontier = std::max(heads_ptr->frontier, chunk + 1);
+		first = heads_ptr->frontier;
+	}
+	for (size_t k = 0; k < kFramePrefetchChunksAhead; k++) {
+		PrefetchNextFrames(heads_ptr, first + k, leaves);
+	}
+}
+
+// Fetches, in the background, chunk `chunk`'s frames of each parquet leaf in `leaves`: per leaf, the first run of them
+// that one read covers (contiguous, up to kReadAheadBytes). Called when a scan starts reading those leaves in the chunk
+// before, so the next chunk's frames are on their way while this one decompresses. A chunk the scan then skips costs
+// bytes, not time. The leaves' runs merge across small gaps and come in parallel parts (one plan for several columns,
+// not a request per column).
+void PrefetchNextFrames(const std::shared_ptr<OpenzlArchiveHeads> &heads_ptr, size_t chunk,
+                        std::vector<uint64_t> leaves_in) {
 	auto &heads = *heads_ptr;
 	std::shared_ptr<FileHandle> src;
+	std::vector<uint64_t> queued;
 	{
 		std::lock_guard<std::mutex> guard(heads.lock);
-		if (chunk >= heads.slots.size() || !heads.src || heads.footers[chunk].empty() ||
-		    !heads.ahead_requested.emplace(std::make_pair(chunk, leaf), OpenzlArchiveHeads::QUEUED).second) {
+		if (chunk >= heads.slots.size() || !heads.src || heads.footers[chunk].empty()) {
+			return;
+		}
+		for (auto leaf : leaves_in) {
+			if (heads.ahead_requested.emplace(std::make_pair(chunk, leaf), OpenzlArchiveHeads::QUEUED).second) {
+				queued.push_back(leaf);
+			}
+		}
+		if (queued.empty()) {
 			return;
 		}
 		src = heads.src;
 	}
-	FetchPool::Get().Submit([heads_ptr, src, chunk, leaf]() {
+	FetchPool::Get().Submit([heads_ptr, src, chunk, queued]() {
 		auto &heads = *heads_ptr;
 		const uint64_t chunk_offset = heads.spans[chunk].first;
+		// Leaves still ours (not cancelled by the chunk reading them itself).
+		std::vector<uint64_t> mine;
 		auto forget = [&]() {
 			std::lock_guard<std::mutex> guard(heads.lock);
-			heads.ahead_requested.erase({chunk, leaf});
+			for (auto leaf : mine) {
+				heads.ahead_requested.erase({chunk, leaf});
+			}
 			heads.ready.notify_all();
 		};
 		{
 			std::lock_guard<std::mutex> guard(heads.lock);
-			auto r = heads.ahead_requested.find({chunk, leaf});
-			if (r == heads.ahead_requested.end() || r->second != OpenzlArchiveHeads::QUEUED) {
+			for (auto leaf : queued) {
+				auto r = heads.ahead_requested.find({chunk, leaf});
+				if (r != heads.ahead_requested.end() && r->second == OpenzlArchiveHeads::QUEUED) {
+					r->second = OpenzlArchiveHeads::PLANNING;
+					mine.push_back(leaf);
+				}
+			}
+			if (mine.empty()) {
 				return; // cancelled: the chunk got there first
 			}
-			r->second = OpenzlArchiveHeads::PLANNING;
 		}
-		std::vector<std::shared_ptr<OpenzlArchiveHeads::Ahead>> entries;
-		std::vector<uint64_t> offsets;
-		uint64_t start = 0, end = 0;
+		struct Run {
+			uint64_t leaf;
+			uint64_t start, end;
+			std::vector<uint64_t> offsets;
+			std::vector<std::shared_ptr<OpenzlArchiveHeads::Ahead>> entries;
+		};
+		std::vector<Run> runs;
 		try {
 			// The chunk's bundle index, parsed once for all its columns' prefetches: from its prefetched probe bytes
 			// if they are there, else from a read of our own.
@@ -683,68 +761,114 @@ void PrefetchNextFrames(const std::shared_ptr<OpenzlArchiveHeads> &heads_ptr, si
 			}
 			auto &index = parsed->index;
 			auto &leaves = parsed->leaves;
-			size_t k = 0;
-			while (k < leaves.size() && leaves[k] != leaf) {
-				k++;
-			}
-			if (k == leaves.size()) {
-				return forget();
-			}
-			start = end = index.columns[k].frame_offset;
-			for (; k < leaves.size() && leaves[k] == leaf; k++) {
-				auto &col = index.columns[k];
-				if (col.frame_offset != end || end + col.frame_length - start > kReadAheadBytes) {
-					break;
+			for (auto leaf : mine) {
+				size_t k = 0;
+				while (k < leaves.size() && leaves[k] != leaf) {
+					k++;
 				}
-				offsets.push_back(col.frame_offset);
-				end += col.frame_length;
+				if (k == leaves.size()) {
+					continue;
+				}
+				Run run;
+				run.leaf = leaf;
+				run.start = run.end = index.columns[k].frame_offset;
+				for (; k < leaves.size() && leaves[k] == leaf; k++) {
+					auto &col = index.columns[k];
+					if (col.frame_offset != run.end || run.end + col.frame_length - run.start > kReadAheadBytes) {
+						break;
+					}
+					run.offsets.push_back(col.frame_offset);
+					run.end += col.frame_length;
+				}
+				runs.push_back(std::move(run));
 			}
-			{
-				std::lock_guard<std::mutex> guard(heads.lock);
+			std::lock_guard<std::mutex> guard(heads.lock);
+			// Keep the runs of leaves still planning (not cancelled meanwhile by the chunk reading them itself);
+			// release the rest (cancelled, or not in this chunk).
+			std::vector<Run> kept;
+			uint64_t need = 0;
+			for (auto &run : runs) {
+				auto r = heads.ahead_requested.find({chunk, run.leaf});
+				if (r != heads.ahead_requested.end() && r->second == OpenzlArchiveHeads::PLANNING) {
+					need += run.end - run.start;
+					kept.push_back(std::move(run));
+				}
+			}
+			runs = std::move(kept);
+			const bool room = !runs.empty() && MakeAheadRoom(heads, need);
+			for (auto leaf : mine) {
+				bool keep = false;
+				for (auto &run : runs) {
+					keep |= room && run.leaf == leaf;
+				}
 				auto r = heads.ahead_requested.find({chunk, leaf});
-				if (r == heads.ahead_requested.end() || r->second != OpenzlArchiveHeads::PLANNING) {
-					return; // cancelled while planning: the chunk is reading these frames itself
+				if (!keep && r != heads.ahead_requested.end() && r->second == OpenzlArchiveHeads::PLANNING) {
+					heads.ahead_requested.erase(r);
 				}
-				if (!MakeAheadRoom(heads, end - start)) {
-					heads.ahead_requested.erase({chunk, leaf});
-					heads.ready.notify_all();
-					return;
-				}
-				for (size_t i = 0; i < offsets.size(); i++) {
+			}
+			mine.clear();
+			if (!room) {
+				heads.ready.notify_all();
+				return;
+			}
+			for (auto &run : runs) {
+				for (size_t i = 0; i < run.offsets.size(); i++) {
 					auto e = std::make_shared<OpenzlArchiveHeads::Ahead>();
 					e->chunk = chunk;
-					e->leaf = leaf;
-					e->offset = offsets[i];
-					e->length = (i + 1 < offsets.size() ? offsets[i + 1] : end) - offsets[i];
-					if (!heads.ahead.emplace(chunk_offset + offsets[i], e).second) {
+					e->leaf = run.leaf;
+					e->offset = run.offsets[i];
+					e->length = (i + 1 < run.offsets.size() ? run.offsets[i + 1] : run.end) - run.offsets[i];
+					if (!heads.ahead.emplace(chunk_offset + run.offsets[i], e).second) {
 						continue; // already held (fetched by an earlier prefetch)
 					}
-					heads.ahead_order.push_back(chunk_offset + offsets[i]);
+					heads.ahead_order.push_back(chunk_offset + run.offsets[i]);
 					heads.ahead_bytes += e->length;
-					entries.push_back(e);
+					run.entries.push_back(e);
 				}
-				heads.ahead_requested[{chunk, leaf}] = OpenzlArchiveHeads::PLANNED;
-				heads.ready.notify_all();
+				heads.ahead_requested[{chunk, run.leaf}] = OpenzlArchiveHeads::PLANNED;
 			}
+			heads.ready.notify_all();
 		} catch (...) {
 			return forget();
 		}
-		string bytes;
-		bool ok = true;
-		try {
-			bytes.resize(end - start);
-			src->Read(&bytes[0], bytes.size(), chunk_offset + start);
-		} catch (...) {
-			ok = false;
-		}
-		std::lock_guard<std::mutex> guard(heads.lock);
-		for (auto &e : entries) {
-			if (ok) {
-				e->bytes = bytes.substr(e->offset - start, e->length);
-			} else {
-				e->failed = true;
+		// Merge the runs across small gaps, fetch every merged range in parallel parts, hand out the frames.
+		std::sort(runs.begin(), runs.end(), [](const Run &x, const Run &y) { return x.start < y.start; });
+		struct Range {
+			uint64_t start, end;
+			std::vector<size_t> runs;
+			string bytes;
+			bool ok;
+		};
+		std::vector<Range> ranges;
+		for (size_t j = 0; j < runs.size(); j++) {
+			if (ranges.empty() || runs[j].start < ranges.back().end ||
+			    runs[j].start - ranges.back().end > kCoalesceGapBytes) {
+				ranges.push_back(Range {runs[j].start, runs[j].end, {}, string(), true});
 			}
-			e->done = true;
+			ranges.back().end = std::max(ranges.back().end, runs[j].end);
+			ranges.back().runs.push_back(j);
+		}
+		FetchPool::Get().Run(ranges.size(), [&](size_t r) {
+			auto &range = ranges[r];
+			try {
+				range.bytes.resize(range.end - range.start);
+				ReadRemoteParts(*src, &range.bytes[0], range.bytes.size(), chunk_offset + range.start);
+			} catch (...) {
+				range.ok = false;
+			}
+		});
+		std::lock_guard<std::mutex> guard(heads.lock);
+		for (auto &range : ranges) {
+			for (auto j : range.runs) {
+				for (auto &e : runs[j].entries) {
+					if (range.ok) {
+						e->bytes = range.bytes.substr(e->offset - range.start, e->length);
+					} else {
+						e->failed = true;
+					}
+					e->done = true;
+				}
+			}
 		}
 		heads.ready.notify_all();
 	});
@@ -897,7 +1021,7 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	// The first frame of a leaf in this chunk: a scan is starting on that column here, so send for the next chunk's.
 	if (heads && !b.leaves.empty() && !b.wide &&
 	    (column_index == 0 || b.leaves[column_index - 1] != b.leaves[column_index])) {
-		PrefetchNextFrames(heads, chunk_index + 1, b.leaves[column_index]);
+		PrefetchAhead(heads, chunk_index, {b.leaves[column_index]});
 	}
 	{
 		string ahead;
@@ -931,7 +1055,11 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	string bytes(end - col.frame_offset, '\0');
 	if (!bytes.empty()) {
 		// No chunk lock: src is opened for parallel access (OpenSource) and a bundle never releases it.
-		src->Read(&bytes[0], bytes.size(), frame_offset + col.frame_offset);
+		if (remote) {
+			ReadRemoteParts(*src, &bytes[0], bytes.size(), frame_offset + col.frame_offset);
+		} else {
+			src->Read(&bytes[0], bytes.size(), frame_offset + col.frame_offset);
+		}
 	}
 	for (size_t i = 0; i < ahead.size(); i++) {
 		auto &next = b.index.columns[column_index + 1 + i];
@@ -941,6 +1069,145 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	ahead.clear();
 	bytes.resize(col.frame_length);
 	return StoreColumn(column_index, bytes);
+}
+
+void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
+	auto &b = *bundle;
+	// Claim each wanted frame not loaded or being loaded by another read, then the same field's next frames as in
+	// LoadColumn (read-ahead, kept compressed). Frames another read holds are skipped: the caller's LoadColumn waits.
+	struct Item {
+		size_t column;
+		bool wanted;
+		string bytes; // compressed frame, once fetched (or taken from a prefetch / earlier read-ahead)
+	};
+	std::vector<std::unique_lock<std::mutex>> locks;
+	std::vector<Item> items;
+	std::vector<char> claimed(b.index.columns.size(), 0);
+	// The first frame of a leaf in this chunk: a scan is starting on that column here, so send for the next chunk's
+	// (all such leaves in one plan, as LoadColumn does for one).
+	if (heads && !b.leaves.empty() && !b.wide) {
+		std::vector<uint64_t> starting;
+		for (auto c : wanted) {
+			if (c == 0 || b.leaves[c - 1] != b.leaves[c]) {
+				starting.push_back(b.leaves[c]);
+			}
+		}
+		if (!starting.empty()) {
+			PrefetchAhead(heads, chunk_index, starting);
+		}
+	}
+	for (auto c : wanted) {
+		if (claimed[c]) {
+			continue;
+		}
+		std::unique_lock<std::mutex> lock(*b.column_locks[c], std::try_to_lock);
+		if (!lock.owns_lock() || b.columns[c]) {
+			continue;
+		}
+		claimed[c] = 1;
+		locks.push_back(std::move(lock));
+		Item item {c, true, string()};
+		auto &col = b.index.columns[c];
+		if (!b.pending[c].empty()) {
+			item.bytes = std::move(b.pending[c]);
+			b.pending[c].clear();
+			b.cached_bytes -= item.bytes.size();
+			items.push_back(std::move(item));
+			continue;
+		}
+		if (heads && !b.leaves.empty() &&
+		    TakeAheadFrame(*heads, chunk_index, b.leaves[c], frame_offset + col.frame_offset, item.bytes) &&
+		    item.bytes.size() == col.frame_length) {
+			items.push_back(std::move(item));
+			continue;
+		}
+		item.bytes.clear();
+		items.push_back(std::move(item));
+		if (b.leaves.empty()) {
+			continue;
+		}
+		uint64_t end = col.frame_offset + col.frame_length;
+		for (size_t k = c + 1; k < b.index.columns.size() && b.leaves[k] == b.leaves[c]; k++) {
+			auto &next = b.index.columns[k];
+			if (claimed[k] || next.frame_offset != end ||
+			    end + next.frame_length - col.frame_offset > kReadAheadBytes) {
+				break;
+			}
+			std::unique_lock<std::mutex> next_lock(*b.column_locks[k], std::try_to_lock);
+			if (!next_lock.owns_lock() || b.columns[k] || !b.pending[k].empty()) {
+				break;
+			}
+			claimed[k] = 1;
+			end += next.frame_length;
+			locks.push_back(std::move(next_lock));
+			items.push_back(Item {k, false, string()});
+		}
+	}
+	// The frames to fetch, in archive order, merged into ranges across small gaps; each range is fetched in parts.
+	std::vector<size_t> fetch;
+	for (size_t i = 0; i < items.size(); i++) {
+		if (items[i].bytes.empty() && b.index.columns[items[i].column].frame_length) {
+			fetch.push_back(i);
+		}
+	}
+	std::sort(fetch.begin(), fetch.end(), [&](size_t x, size_t y) {
+		return b.index.columns[items[x].column].frame_offset < b.index.columns[items[y].column].frame_offset;
+	});
+	struct Range {
+		uint64_t start, end;
+		std::vector<size_t> items;
+		string bytes;
+	};
+	std::vector<Range> ranges;
+	for (auto i : fetch) {
+		auto &col = b.index.columns[items[i].column];
+		const uint64_t start = col.frame_offset, end = col.frame_offset + col.frame_length;
+		if (ranges.empty() || start < ranges.back().end || start - ranges.back().end > kCoalesceGapBytes) {
+			ranges.push_back(Range {start, end, {}, string()});
+		}
+		ranges.back().end = std::max(ranges.back().end, end);
+		ranges.back().items.push_back(i);
+	}
+	struct Part {
+		size_t range;
+		uint64_t start, length;
+	};
+	std::vector<Part> parts;
+	for (size_t r = 0; r < ranges.size(); r++) {
+		auto &range = ranges[r];
+		const uint64_t n = range.end - range.start;
+		range.bytes.resize(n);
+		const uint64_t count = n <= kRemotePartBytes ? 1 : (n + kRemotePartBytes - 1) / kRemotePartBytes;
+		const uint64_t each = (n + count - 1) / count;
+		for (uint64_t start = 0; start < n; start += each) {
+			parts.push_back(Part {r, start, std::min(each, n - start)});
+		}
+	}
+	// A failed fetch throws out of here with nothing kept (the locks drop; a later read fetches the frames again).
+	FetchPool::Get().Run(parts.size(), [&](size_t p) {
+		auto &part = parts[p];
+		auto &range = ranges[part.range];
+		src->Read(&range.bytes[part.start], part.length, frame_offset + range.start + part.start);
+	});
+	for (auto &range : ranges) {
+		for (auto i : range.items) {
+			auto &col = b.index.columns[items[i].column];
+			items[i].bytes = range.bytes.substr(col.frame_offset - range.start, col.frame_length);
+		}
+		string().swap(range.bytes);
+	}
+	std::vector<size_t> decompress;
+	for (size_t i = 0; i < items.size(); i++) {
+		if (items[i].wanted) {
+			decompress.push_back(i);
+		} else {
+			b.cached_bytes += items[i].bytes.size();
+			b.pending[items[i].column] = std::move(items[i].bytes);
+		}
+	}
+	for (auto k : decompress) {
+		StoreColumn(items[k].column, items[k].bytes);
+	}
 }
 
 void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
@@ -984,7 +1251,7 @@ void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {
 				}
 			}
 			if (missing.size() > 1) {
-				FetchPool::Get().Run(missing.size(), [&](size_t i) { LoadColumn(missing[i]); });
+				LoadColumns(missing);
 			}
 		}
 	}
