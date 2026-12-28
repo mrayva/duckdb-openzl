@@ -56,6 +56,15 @@ struct ColumnSplit {
 constexpr size_t kDefaultColumnFrameBytes = 1 << 20;
 bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t column_frame_bytes = 0);
 
+// Merges parquet files staged from disjoint sets of top-level columns of the same rows into one parquet file. Each
+// part must have the same row groups (same row counts). order[i] = {part, top-level field within that part} gives the
+// merged file's i-th top-level column; every field of every part must appear once. Column chunks are copied as they
+// are (with their offsets rebased); bloom filters, page indexes and sorting columns are dropped, as
+// SplitParquetColumns drops them. The footer's other fields come from part 0. Returns false -- the caller can't use
+// the parts -- for anything it doesn't handle: mismatched row groups, encryption, a malformed footer.
+bool MergeParquetColumns(const std::vector<const std::string *> &parts,
+                         const std::vector<std::pair<size_t, size_t>> &order, std::string &out);
+
 // Lays out a bundle from a split and the compressed frame of each single-column file (same order as split.minis).
 std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::string> &frames);
 

@@ -418,8 +418,8 @@ Two build gotchas worth knowing if you touch this again:
 ## COPY options
 
 `COPY ... (FORMAT OPENZL)` takes the options in this README (`COMPRESSION_LEVEL`, `CHUNK_SIZE_BYTES`, `COMPRESS_THREADS`,
-`TRAINED_COMPRESSOR`, `IN_MEMORY`, `CONTAINER_VERSION`, `COLUMN_FRAME_BYTES`, `DICTIONARY_SIZE_LIMIT`, `FORMAT_VERSION`,
-`PROFILE`, `PERMISSIVE`, `PARQUET_CHUNK_SIZE_BYTES`, `FALLBACK_TO_GENERIC`), DuckDB's generic COPY options
+`TRAINED_COMPRESSOR`, `IN_MEMORY`, `CONTAINER_VERSION`, `COLUMN_FRAME_BYTES`, `DICTIONARY_SIZE_LIMIT`,
+`STRING_DICTIONARY_SIZE_LIMIT`, `FORMAT_VERSION`, `PROFILE`, `PERMISSIVE`, `PARQUET_CHUNK_SIZE_BYTES`, `FALLBACK_TO_GENERIC`), DuckDB's generic COPY options
 (`PARTITION_BY`, `FILE_SIZE_BYTES`, `OVERWRITE`, ...) and these parquet writer options, passed through unchanged:
 `ROW_GROUP_SIZE`, `ROW_GROUP_SIZE_BYTES`, `FIELD_IDS`, `KV_METADATA`, `TIMESTAMP_IS_ADJUSTED_TO_UTC`. Anything else is an
 error with suggestions, as with `FORMAT PARQUET`. That includes `COMPRESSION` / `CODEC` (OpenZL replaces the codec), and
@@ -757,6 +757,29 @@ an explicit number is the parquet writer's entry limit. Automatic mode stays pla
 trained compressor, and when `FORMAT_VERSION` is pinned below 24 (the serial graph needs 24+). The archive layout is
 unchanged, so v0.1.0 reads these archives. `openzl://` writes of dictionary-encoded parquet now compress per column the
 same way (dictionary columns with the serial graph) instead of falling back to one generic frame.
+
+**Their own dictionary limit for string columns** (after v0.2.0; `openzl_string_dictionary_size_limit` /
+`STRING_DICTIONARY_SIZE_LIMIT`, default automatic). Strings gain from dictionaries well past 1024 entries -- the NYSE
+reference and TAQ tables have many VARCHAR columns with a few thousand distinct values per row group -- while the same
+limit on numeric columns makes them up to 60% larger. DuckDB's parquet writer takes one limit for every column, so in
+automatic mode a table with both string (VARCHAR, BLOB) and other columns stages each chunk in two parquet writers and
+merges them back into one file in the table's column order: strings at a fifth of the row group's rows (24576 at the
+default 122880, DuckDB's own default), the rest at the usual one per 120 rows. A table of only strings takes the string
+limit in one writer. 125 NYSE tables loaded since 2026-10-01 (524M rows, 4 threads, best of 3):
+
+| | zstd parquet | v0.2.0 (one limit, 1024) | one limit, 100000 | per type (default) |
+|---|---|---|---|---|
+| size | 6.468GB | 6.255GB (0.967x) | 6.255GB (0.967x) | **5.895GB (0.912x)** |
+| full scans (sum of all tables) | 9.88s | 15.81s | 7.55s | **7.83s** |
+| writes | 109s | 91s | 133s | 108s |
+| smaller than parquet (38 tables of 1MB+) | | 28 | 19 | **34** |
+
+The writer has no size check, so a row group with fewer distinct values than the limit gets a dictionary even when every
+value is unique; the proportional limit keeps that to short tails and tiny tables (single-row-group symbol tables grow by
+0.1-0.2MB). Strings that hold numbers can do better plain (one 22M-row table of 16 numeric VARCHAR columns: 196.5MB plain,
+251.9MB with string dictionaries, zstd parquet 266.2MB): use `STRING_DICTIONARY_SIZE_LIMIT 0` (the same limit as other
+columns) or cast them. An explicit `DICTIONARY_SIZE_LIMIT`, `FIELD_IDS` (numbered per writer) or `ROW_GROUP_SIZE_BYTES`
+(which could cut the two writers' row groups at different rows) keeps one writer and one limit for every column.
 
 **Faster numeric column reads** (after v0.1.0). Reading one plain numeric column (`sum(Bid_Price)`) used to take twice
 as long as from zstd parquet. A warm cache showed it was all decompression: with frames already decompressed the archive
