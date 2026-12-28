@@ -85,6 +85,9 @@ class TReader {
 public:
 	TReader(const uint8_t *p, size_t n) : p_(p), end_(p + n) {
 	}
+	const uint8_t *Pos() const {
+		return p_;
+	}
 	TValue ReadStruct(int depth = 0) {
 		if (depth > 32) {
 			throw Malformed();
@@ -410,6 +413,214 @@ bool SchemaFields(const TValue &schema, std::vector<SchemaField> &fields, size_t
 	return pos == schema.elems.size() && n_leaves > 0;
 }
 } // namespace
+
+bool ParquetLeaves(const std::string &footer, std::vector<ParquetLeaf> &out) {
+	out.clear();
+	if (footer.size() < 12 || footer.compare(footer.size() - 4, 4, "PAR1") != 0) {
+		return false;
+	}
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(footer.data()), footer.size() - 8);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	auto schema = meta.Field(fmd::SCHEMA);
+	std::vector<SchemaField> fields;
+	size_t n_leaves = 0;
+	if (!schema || !SchemaFields(*schema, fields, n_leaves)) {
+		return false;
+	}
+	for (auto &field : fields) {
+		for (size_t e = field.schema_begin; e < field.schema_end; e++) {
+			auto &element = schema->elems[e];
+			auto nc = element.Field(se::NUM_CHILDREN);
+			if (nc && nc->i > 0) {
+				continue;
+			}
+			ParquetLeaf leaf;
+			if (field.schema_end - field.schema_begin == 1) {
+				if (auto name = element.Field(4)) {
+					leaf.name = name->bin;
+				}
+			}
+			auto get = [&](int16_t id, int64_t dflt) {
+				auto f = element.Field(id);
+				return f ? f->i : dflt;
+			};
+			leaf.physical_type = get(1, -1);
+			leaf.repetition = get(3, 0);
+			leaf.converted_type = get(6, -1);
+			leaf.scale = get(7, 0);
+			leaf.precision = get(8, 0);
+			leaf.has_logical_type = element.Field(10) != nullptr;
+			out.push_back(std::move(leaf));
+		}
+	}
+	return out.size() == n_leaves;
+}
+
+bool PlainFixedWidthPages(const char *file, size_t size, size_t width, std::vector<PlainValues> &out) {
+	if (size < 12 || memcmp(file, "PAR1", 4) != 0 || memcmp(file + size - 4, "PAR1", 4) != 0) {
+		return false;
+	}
+	uint32_t footer_len = 0;
+	memcpy(&footer_len, file + size - 8, 4);
+	if (footer_len == 0 || footer_len > size - 12) {
+		return false;
+	}
+	const size_t footer_start = size - 8 - footer_len;
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(file) + footer_start, footer_len);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	auto schema = meta.Field(fmd::SCHEMA);
+	auto row_groups = meta.Field(fmd::ROW_GROUPS);
+	if (!schema || schema->elems.size() != 2 || !row_groups) {
+		return false;
+	}
+	auto rep = schema->elems[1].Field(3);
+	const int64_t repetition = rep ? rep->i : 0;
+	if (repetition == 2) {
+		return false;
+	}
+	const bool has_def = repetition == 1;
+	for (auto &group : row_groups->elems) {
+		auto cols = group.Field(rg::COLUMNS);
+		if (!cols || cols->elems.size() != 1) {
+			return false;
+		}
+		auto md = cols->elems[0].Field(cc::META_DATA);
+		if (!md) {
+			return false;
+		}
+		auto codec = md->Field(4);
+		auto dpo = md->Field(cmd::DATA_PAGE_OFFSET);
+		auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+		auto tcs = md->Field(cmd::TOTAL_COMPRESSED_SIZE);
+		if ((codec && codec->i != 0) || !dpo || !tcs || (dio && dio->i > 0) || dpo->i < 4 ||
+		    static_cast<uint64_t>(dpo->i) + static_cast<uint64_t>(tcs->i) > footer_start) {
+			return false;
+		}
+		const uint8_t *p = reinterpret_cast<const uint8_t *>(file) + dpo->i;
+		const uint8_t *chunk_end = p + tcs->i;
+		while (p < chunk_end) {
+			TValue header;
+			const uint8_t *data;
+			try {
+				TReader reader(p, static_cast<size_t>(chunk_end - p));
+				header = reader.ReadStruct();
+				data = reader.Pos();
+			} catch (const Malformed &) {
+				return false;
+			}
+			auto type = header.Field(1);
+			auto csize = header.Field(3);
+			if (!type || !csize || csize->i < 0 || data + csize->i > chunk_end) {
+				return false;
+			}
+			const uint8_t *page_end = data + csize->i;
+			if (type->i != 0) { // only V1 data pages
+				return false;
+			}
+			auto dph = header.Field(5);
+			auto nv = dph ? dph->Field(1) : nullptr;
+			auto enc = dph ? dph->Field(2) : nullptr;
+			if (!nv || nv->i < 0 || !enc || enc->i != 0) {
+				return false;
+			}
+			const uint64_t num_values = static_cast<uint64_t>(nv->i);
+			const uint8_t *values = data;
+			PlainValues page;
+			page.count = num_values;
+			uint64_t non_null = num_values;
+			if (has_def) {
+				// 4-byte length, then RLE/bit-packed hybrid runs at bit width 1. Runs of 1s covering the page (the
+				// usual case) leave `valid` empty; anything else is expanded to one byte per row.
+				if (page_end - data < 4) {
+					return false;
+				}
+				uint32_t def_len = 0;
+				memcpy(&def_len, data, 4);
+				const uint8_t *q = data + 4, *def_end = q + def_len;
+				if (def_end > page_end) {
+					return false;
+				}
+				std::vector<uint8_t> levels;
+				bool all_valid = true;
+				uint64_t covered = 0;
+				while (q < def_end && covered < num_values) {
+					uint64_t header = 0;
+					int shift = 0;
+					while (true) {
+						if (q >= def_end || shift > 56) {
+							return false;
+						}
+						uint8_t b = *q++;
+						header |= static_cast<uint64_t>(b & 0x7F) << shift;
+						if (!(b & 0x80)) {
+							break;
+						}
+						shift += 7;
+					}
+					if (header & 1) { // bit-packed: groups of 8 one-bit values, one byte each
+						const uint64_t groups = header >> 1;
+						if (static_cast<uint64_t>(def_end - q) < groups) {
+							return false;
+						}
+						if (all_valid) {
+							levels.assign(covered, 1);
+							all_valid = false;
+						}
+						for (uint64_t g = 0; g < groups; g++, q++) {
+							for (int bit = 0; bit < 8; bit++) {
+								levels.push_back((*q >> bit) & 1);
+							}
+						}
+						covered += groups * 8;
+					} else {
+						const uint64_t run = header >> 1;
+						if (q >= def_end || *q > 1) {
+							return false;
+						}
+						const uint8_t value = *q++;
+						if (value == 0 && all_valid) {
+							levels.assign(covered, 1);
+							all_valid = false;
+						}
+						if (!all_valid) {
+							levels.insert(levels.end(), run, value);
+						}
+						covered += run;
+					}
+				}
+				if (covered < num_values) {
+					return false;
+				}
+				if (!all_valid) {
+					levels.resize(num_values);
+					non_null = 0;
+					for (auto v : levels) {
+						non_null += v;
+					}
+					page.valid = std::move(levels);
+				}
+				values = def_end;
+			}
+			if (static_cast<uint64_t>(page_end - values) != non_null * width) {
+				return false;
+			}
+			page.data = reinterpret_cast<const char *>(values);
+			out.push_back(std::move(page));
+			p = page_end;
+		}
+	}
+	return true;
+}
 
 bool MergeParquetColumns(const std::vector<const std::string *> &parts,
                          const std::vector<std::pair<size_t, size_t>> &order, std::string &out) {

@@ -66,6 +66,30 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 bool MergeParquetColumns(const std::vector<const std::string *> &parts,
                          const std::vector<std::pair<size_t, size_t>> &order, std::string &out);
 
+// A parquet leaf column as its footer's schema describes it (prototype native scan).
+struct ParquetLeaf {
+	std::string name;             // the top-level field's name ("" for a leaf nested inside a group)
+	int64_t physical_type = -1;   // parquet Type: 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, ...
+	int64_t converted_type = -1;  // parquet ConvertedType, -1 if absent (5 = DECIMAL)
+	int64_t scale = 0, precision = 0;
+	int64_t repetition = 0;       // 0 REQUIRED, 1 OPTIONAL, 2 REPEATED
+	bool has_logical_type = false;
+};
+// The leaves of a parquet footer (FileMetaData, its 4-byte length and "PAR1"), depth-first. False if malformed.
+bool ParquetLeaves(const std::string &footer, std::vector<ParquetLeaf> &out);
+
+// One data page of plain-encoded fixed-width values inside a buffer: `count` rows, whose non-NULL values sit densely
+// at `data`. `valid` is empty when no row is NULL, else one byte per row (1 = has a value).
+struct PlainValues {
+	const char *data = nullptr;
+	uint64_t count = 0;
+	std::vector<uint8_t> valid;
+};
+// Walks a single-leaf parquet file (a bundle's single-column file) and appends its data pages. Only uncompressed V1
+// data pages of plain fixed-width values of a required or optional (not repeated) leaf; false for anything else --
+// dictionary pages, other encodings, repetition.
+bool PlainFixedWidthPages(const char *file, size_t size, size_t width, std::vector<PlainValues> &out);
+
 // Lays out a bundle from a split and the compressed frame of each single-column file (same order as split.minis).
 std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::string> &frames);
 

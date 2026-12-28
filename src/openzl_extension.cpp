@@ -1932,6 +1932,8 @@ static CopyFunction GetOpenzlCopyFunction() {
 	return function;
 }
 
+TableFunction GetOpenzlScanPlainFunction(); // openzl_native_scan.cpp (prototype)
+
 static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("openzl_decompress", {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, OpenzlDecompressFun));
@@ -2084,6 +2086,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GetOpenzlTrainFunction());
 	loader.RegisterFunction(GetOpenzlPromoteFunction());
 	loader.RegisterFunction(GetOpenzlRestoreFunction());
+	loader.RegisterFunction(GetOpenzlScanPlainFunction());
 }
 
 void OpenzlExtension::Load(ExtensionLoader &loader) {
