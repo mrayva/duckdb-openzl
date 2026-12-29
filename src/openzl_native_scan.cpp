@@ -28,6 +28,10 @@
 #include "duckdb/planner/table_filter_state.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector/dictionary_vector.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 
 #include <algorithm>
@@ -161,6 +165,10 @@ idx_t NativeWidth(const openzl_bridge::ParquetLeaf &leaf, const LogicalType &typ
 	}
 	const auto pt = leaf.physical_type, ct = leaf.converted_type;
 	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return pt == 6 && ct == 0 ? sizeof(string_t) : 0; // BYTE_ARRAY, UTF8
+	case LogicalTypeId::BLOB:
+		return pt == 6 && ct == -1 && !leaf.has_logical_type ? sizeof(string_t) : 0;
 	case LogicalTypeId::INTEGER:
 		return pt == 1 && (ct == -1 || ct == 17) ? 4 : 0; // INT_32
 	case LogicalTypeId::UINTEGER:
@@ -210,14 +218,67 @@ bool NativeChunkSupported(const openzl_bridge::ColumnChunkLayout &chunk) {
 	return true;
 }
 
+bool ValidUtf8(const char *data, size_t length) {
+	return Utf8Proc::Analyze(data, length) != UnicodeType::INVALID;
+}
+
+// The null count's part of row-group statistics.
+void ApplyNullCount(BaseStatistics &result, const openzl_bridge::ColumnChunkStats &stats, uint64_t rows) {
+	if (!stats.has_null_count) {
+		return;
+	}
+	if (stats.null_count == 0) {
+		result.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+	} else if (static_cast<uint64_t>(stats.null_count) >= rows) {
+		result.Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+	}
+}
+
+// String statistics the way the parquet reader builds them (ParquetStatisticsUtils::TransformParquetStatistics):
+// min / max are truncated unless the writer flagged them exact, and exact ones of a VARCHAR column must be valid
+// UTF-8 to be used.
+unique_ptr<BaseStatistics> NativeStringStats(const openzl_bridge::ColumnChunkStats &stats, const LogicalType &type,
+                                             uint64_t rows) {
+	const bool is_varchar = type.id() == LogicalTypeId::VARCHAR;
+	const auto min_type = stats.min_exact ? StringStatsType::EXACT_STATS : StringStatsType::TRUNCATED_STATS;
+	const auto max_type = stats.max_exact ? StringStatsType::EXACT_STATS : StringStatsType::TRUNCATED_STATS;
+	auto usable = [&](const string &value, StringStatsType kind) {
+		return kind == StringStatsType::TRUNCATED_STATS || !is_varchar || ValidUtf8(value.data(), value.size());
+	};
+	const bool has_min = stats.has_min_max && usable(stats.min, min_type);
+	const bool has_max = stats.has_min_max && usable(stats.max, max_type);
+	if (!has_min && !has_max && !stats.has_null_count) {
+		return nullptr;
+	}
+	unique_ptr<BaseStatistics> result;
+	if (has_min && has_max && stats.min_exact && stats.max_exact && stats.min == stats.max) {
+		result = StringStats::CreateEmpty(type).ToUnique();
+		StringStats::FromConstant(*result, string_t(stats.min));
+		result->Set(StatsInfo::CAN_HAVE_NULL_AND_VALID_VALUES);
+	} else {
+		result = StringStats::CreateUnknown(type).ToUnique();
+		if (has_min) {
+			StringStats::SetMin(*result, string_t(stats.min), min_type);
+		}
+		if (has_max) {
+			StringStats::SetMax(*result, string_t(stats.max), max_type);
+		}
+	}
+	ApplyNullCount(*result, stats, rows);
+	return result;
+}
+
 // Row-group statistics as DuckDB statistics, for pruning; nullptr if they can't be used. Floating-point columns
 // aren't pruned on min/max (a NaN, which sorts above every number in DuckDB, isn't in parquet's min/max), nor
 // unsigned ones.
 unique_ptr<BaseStatistics> NativeStats(const openzl_bridge::ColumnChunkStats &stats, const LogicalType &type,
                                        idx_t width, uint64_t rows) {
+	const auto id = type.id();
+	if (id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BLOB) {
+		return NativeStringStats(stats, type, rows);
+	}
 	auto result = make_uniq<BaseStatistics>(NumericStats::CreateUnknown(type));
 	bool useful = false;
-	const auto id = type.id();
 	if (stats.has_min_max && stats.min.size() == width && stats.max.size() == width && id != LogicalTypeId::FLOAT &&
 	    id != LogicalTypeId::DOUBLE && id != LogicalTypeId::UINTEGER && id != LogicalTypeId::UBIGINT) {
 		auto value = [&](const string &bytes) -> Value {
@@ -348,6 +409,20 @@ struct NativeScanGlobal : public GlobalTableFunctionState {
 
 struct DecodedColumn {
 	unique_ptr<data_t[]> values;
+	// String columns: the column file the values point into (kept alive by the vectors that reference it).
+	std::shared_ptr<const NativeMini> source;
+	// A dictionary-encoded string chunk: per row its dictionary index (the NULL slot for a NULL), and the dictionary
+	// as a DuckDB dictionary entry (its last entry NULL when the column is OPTIONAL) for dictionary vectors.
+	bool dictionary_encoded = false;
+	// Every row NULL (the row group's statistics say so): nothing decoded, a constant NULL.
+	bool all_null = false;
+	std::string dictionary_bytes; // fixed-width dictionary values, as decoded
+	unique_ptr<uint32_t[]> indexes;
+	idx_t index_capacity = 0;
+	buffer_ptr<DictionaryEntry> dictionary;
+	idx_t dictionary_size = 0; // entries in `dictionary`, NULL slot included
+	std::vector<openzl_bridge::ByteArrayRef> dictionary_refs;
+	idx_t serial = 0;   // which decoded row group the dictionary belongs to (for the filter results below)
 	idx_t capacity = 0; // rows
 	std::vector<uint8_t> valid;
 };
@@ -379,7 +454,19 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	idx_t spare_limit = 0;
 	std::vector<uint64_t> wanted;  // scratch: the column files of the row group being loaded
 	vector<DecodedColumn> columns; // per column_ids entry
-	vector<std::pair<idx_t, unique_ptr<TableFilterState>>> filter_states;
+	struct Filter {
+		idx_t column; // index into column_ids
+		unique_ptr<TableFilterState> state;
+		// Can run on a dictionary once instead of on every row: can't throw and drops NULLs (as the parquet reader's
+		// DictionaryDecoder::CanFilter).
+		bool on_dictionary = false;
+		bool null_passes = false;  // a NULL value passes the filter
+		std::vector<uint8_t> pass; // per dictionary entry, for the row group `pass_serial`
+		idx_t pass_serial = 0;
+	};
+	vector<Filter> filters;
+	idx_t serial = 0;           // counts decoded row groups
+	SelectionVector filter_sel; // owned buffer for selections the dictionary filters produce
 	string frame;
 };
 
@@ -487,10 +574,20 @@ unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &contex
 	auto result = make_uniq<NativeScanLocal>();
 	result->columns.resize(global.column_ids.size());
 	result->spare_limit = global.column_ids.size() + 2;
+	result->filter_sel.Initialize(STANDARD_VECTOR_SIZE);
 	if (global.filters) {
+		auto &bind = input.bind_data->Cast<NativeScanBindData>();
 		for (auto &entry : *global.filters) {
-			result->filter_states.emplace_back(entry.GetIndex().GetIndex(),
-			                                   TableFilterState::Initialize(context.client, entry.Filter()));
+			NativeScanLocal::Filter filter;
+			filter.column = entry.GetIndex().GetIndex();
+			filter.state = TableFilterState::Initialize(context.client, entry.Filter());
+			const auto &type = bind.types[global.column_ids[filter.column]];
+			// Whether a NULL passes: decides an all-NULL column chunk at once, and dictionary filtering needs no.
+			auto &expression = ExpressionFilter::GetExpressionFilter(entry.Filter(), "openzl native scan");
+			auto &state = filter.state->Cast<ExpressionFilterState>();
+			filter.null_passes = expression.EvaluateWithConstant(*state.executor, Value(type));
+			filter.on_dictionary = !filter.state->can_throw && !filter.null_passes;
+			result->filters.push_back(std::move(filter));
 		}
 	}
 	return std::move(result);
@@ -526,18 +623,27 @@ std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, Nativ
 	return mini;
 }
 
+// The row group's statistics say every row of this column chunk is NULL.
+bool AllNull(const openzl_bridge::ColumnChunkLayout &layout, uint64_t rows) {
+	return layout.stats.has_null_count && rows > 0 && static_cast<uint64_t>(layout.stats.null_count) == rows;
+}
+
 // Decompresses (or finds in the cross-query cache) the column files the row group needs that the unit hasn't yet.
 void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFile &file, idx_t rg) {
 	auto &chunk = file.archive->chunks[file.chunk];
+	auto &group = chunk.layout.row_groups[rg];
 	const bool cache = OpenzlCacheEnabled();
 	local.wanted.clear();
 	for (auto col : global.column_ids) {
-		local.wanted.push_back(chunk.layout.row_groups[rg].columns[file.leaf_of_column[col]].mini);
+		auto &layout = group.columns[file.leaf_of_column[col]];
+		if (!AllNull(layout, group.num_rows)) {
+			local.wanted.push_back(layout.mini);
+		}
 	}
 	local.ReleaseMinis(&local.wanted);
 	for (auto col : global.column_ids) {
-		auto &layout = chunk.layout.row_groups[rg].columns[file.leaf_of_column[col]];
-		if (local.minis.count(layout.mini)) {
+		auto &layout = group.columns[file.leaf_of_column[col]];
+		if (AllNull(layout, group.num_rows) || local.minis.count(layout.mini)) {
 			continue;
 		}
 		std::shared_ptr<const NativeMini> mini;
@@ -570,31 +676,105 @@ void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFil
 	}
 }
 
+// Keeps a column file alive while a string vector points into it.
+struct NativeMiniHolder : public AuxiliaryDataHolder {
+	explicit NativeMiniHolder(std::shared_ptr<const NativeMini> mini_p) : mini(std::move(mini_p)) {
+	}
+	std::shared_ptr<const NativeMini> mini;
+};
+
 // Decodes every needed column of the row group.
 void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, NativeScanLocal &local,
                     const NativeFile &file, idx_t rg) {
 	LoadMinis(global, local, file, rg);
+	local.serial++;
 	auto &group = file.archive->chunks[file.chunk].layout.row_groups[rg];
 	for (idx_t p = 0; p < global.column_ids.size(); p++) {
 		const column_t col = global.column_ids[p];
 		auto &layout = group.columns[file.leaf_of_column[col]];
+		auto &out = local.columns[p];
+		out.serial = local.serial;
+		out.all_null = AllNull(layout, group.num_rows);
+		out.dictionary_encoded = false;
+		out.source = nullptr;
+		if (out.all_null) {
+			continue;
+		}
 		auto &mini = *local.minis.at(layout.mini);
 		if (layout.mini_row_group >= mini.chunks.size() ||
 		    mini.chunks[layout.mini_row_group].num_rows != group.num_rows) {
 			throw IOException("openzl native scan: %s: column frame doesn't match its row groups", file.archive->path);
 		}
 		auto &cf = mini.chunks[layout.mini_row_group];
-		auto &out = local.columns[p];
 		const idx_t width = bind.widths[col];
 		if (out.capacity < group.num_rows) {
 			out.values = unique_ptr<data_t[]>(new data_t[group.num_rows * width]);
 			out.capacity = group.num_rows;
 		}
+		if (out.index_capacity < group.num_rows) {
+			out.indexes = unique_ptr<uint32_t[]>(new uint32_t[group.num_rows]);
+			out.index_capacity = group.num_rows;
+		}
 		string error;
-		if (!openzl_bridge::DecodeFixedWidthChunk(reinterpret_cast<const char *>(mini.bytes.data.get()) + cf.offset,
-		                                          cf.size, group.num_rows, width, bind.optional[col],
-		                                          reinterpret_cast<char *>(out.values.get()), out.valid, error)) {
-			throw IOException("openzl native scan: %s: %s", file.archive->path, error);
+		const char *chunk_bytes = reinterpret_cast<const char *>(mini.bytes.data.get()) + cf.offset;
+		const auto &type = bind.types[col];
+		const bool is_string = type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB;
+		bool dictionary_encoded = false;
+		idx_t entries = 0;
+		if (is_string) {
+			auto refs = reinterpret_cast<openzl_bridge::ByteArrayRef *>(out.values.get());
+			if (!openzl_bridge::DecodeByteArrayChunk(chunk_bytes, cf.size, group.num_rows, bind.optional[col], refs,
+			                                         out.indexes.get(),
+			                                         type.id() == LogicalTypeId::VARCHAR ? ValidUtf8 : nullptr,
+			                                         out.dictionary_refs, dictionary_encoded, out.valid, error)) {
+				if (type.id() == LogicalTypeId::VARCHAR && error == "invalid UTF-8 in a string column") {
+					throw InvalidInputException("Invalid string encoding found in Parquet file \"%s\": a value of "
+					                            "column \"%s\" is not valid UTF8!",
+					                            file.archive->path, bind.names[col]);
+				}
+				throw IOException("openzl native scan: %s: %s", file.archive->path, error);
+			}
+			entries = out.dictionary_refs.size();
+		} else {
+			if (!openzl_bridge::DecodeFixedWidthChunk(chunk_bytes, cf.size, group.num_rows, width, bind.optional[col],
+			                                          reinterpret_cast<char *>(out.values.get()), out.indexes.get(),
+			                                          out.dictionary_bytes, dictionary_encoded, out.valid, error)) {
+				throw IOException("openzl native scan: %s: %s", file.archive->path, error);
+			}
+			entries = out.dictionary_bytes.size() / width;
+		}
+		out.dictionary_encoded = dictionary_encoded;
+		if (dictionary_encoded) {
+			// The dictionary as a DuckDB dictionary entry; the last entry is the NULL slot of an OPTIONAL column.
+			out.dictionary_size = entries + (bind.optional[col] ? 1 : 0);
+			out.dictionary = DictionaryVector::CreateReusableDictionary(type, out.dictionary_size);
+			auto &data = out.dictionary->data;
+			auto dst = FlatVector::GetDataMutable(data);
+			auto &validity = FlatVector::ValidityMutable(data);
+			validity.Reset(out.dictionary_size);
+			if (is_string) {
+				auto strings = reinterpret_cast<string_t *>(dst);
+				for (idx_t e = 0; e < entries; e++) {
+					const auto ref = out.dictionary_refs[e];
+					strings[e] = ref.data ? string_t(ref.data, ref.length) : string_t();
+				}
+				StringVector::AddAuxiliaryData(data, make_uniq<NativeMiniHolder>(local.minis.at(layout.mini)));
+			} else if (entries) {
+				memcpy(dst, out.dictionary_bytes.data(), entries * width);
+			}
+			if (bind.optional[col]) {
+				memset(dst + entries * width, 0, width);
+				validity.SetInvalid(entries);
+			}
+		} else if (is_string) {
+			// In place: each 16-byte reference becomes a 16-byte string_t (inlined when short).
+			auto refs = reinterpret_cast<openzl_bridge::ByteArrayRef *>(out.values.get());
+			auto strings = reinterpret_cast<string_t *>(out.values.get());
+			for (idx_t r = 0; r < group.num_rows; r++) {
+				const auto ref = refs[r];
+				strings[r] = ref.data ? string_t(ref.data, ref.length) : string_t();
+			}
+			out.source = local.minis.at(layout.mini);
 		}
 	}
 }
@@ -667,6 +847,23 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			if (!views[p]) {
 				const column_t col = global.column_ids[p];
 				auto &decoded = local.columns[p];
+				if (decoded.dictionary_encoded) {
+					// A flat copy of the slice's values (strings point into the column file, alive meanwhile).
+					views[p] = make_uniq<Vector>(bind.types[col], n);
+					auto dst = FlatVector::GetDataMutable(*views[p]);
+					auto dict = FlatVector::GetData(decoded.dictionary->data);
+					auto &dict_validity = FlatVector::Validity(decoded.dictionary->data);
+					auto &validity = FlatVector::ValidityMutable(*views[p]);
+					const uint32_t *ix = decoded.indexes.get() + start;
+					const idx_t width = bind.widths[col];
+					for (idx_t r = 0; r < n; r++) {
+						memcpy(dst + r * width, dict + static_cast<idx_t>(ix[r]) * width, width);
+						if (!dict_validity.RowIsValid(ix[r])) {
+							validity.SetInvalid(r);
+						}
+					}
+					return *views[p];
+				}
 				views[p] = make_uniq<Vector>(bind.types[col], decoded.values.get() + start * bind.widths[col], n);
 				if (!decoded.valid.empty()) {
 					auto &validity = FlatVector::ValidityMutable(*views[p]);
@@ -679,11 +876,43 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			}
 			return *views[p];
 		};
-		for (auto &fs : local.filter_states) {
+		for (auto &filter : local.filters) {
 			if (approved == 0) {
 				break;
 			}
-			ColumnSegment::FilterSelection(sel, view(fs.first), *fs.second, n, approved);
+			auto &decoded = local.columns[filter.column];
+			if (decoded.all_null) {
+				if (!filter.null_passes) {
+					approved = 0;
+				}
+				continue;
+			}
+			if (decoded.dictionary_encoded && filter.on_dictionary && decoded.dictionary_size > 0) {
+				if (filter.pass_serial != decoded.serial) {
+					// Once per row group: which dictionary entries pass.
+					SelectionVector dictionary_sel;
+					idx_t passing = decoded.dictionary_size;
+					ColumnSegment::FilterSelection(dictionary_sel, decoded.dictionary->data, *filter.state,
+					                               decoded.dictionary_size, passing);
+					filter.pass.assign(decoded.dictionary_size, 0);
+					for (idx_t i = 0; i < passing; i++) {
+						filter.pass[dictionary_sel.get_index(i)] = 1;
+					}
+					filter.pass_serial = decoded.serial;
+				}
+				const uint32_t *ix = decoded.indexes.get() + start;
+				idx_t kept = 0;
+				for (idx_t i = 0; i < approved; i++) {
+					const idx_t r = sel.get_index(i);
+					if (filter.pass[ix[r]]) {
+						local.filter_sel.set_index(kept++, r);
+					}
+				}
+				sel.Initialize(local.filter_sel);
+				approved = kept;
+				continue;
+			}
+			ColumnSegment::FilterSelection(sel, view(filter.column), *filter.state, n, approved);
 		}
 		if (approved == 0) {
 			continue;
@@ -694,7 +923,30 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			const idx_t width = bind.widths[col];
 			auto &decoded = local.columns[p];
 			auto &vec = output.data[o];
+			if (decoded.all_null) {
+				vec.SetVectorType(VectorType::CONSTANT_VECTOR);
+				ConstantVector::SetNull(vec, true);
+				continue;
+			}
+			if (decoded.dictionary_encoded) {
+				SelectionVector rows(approved);
+				const uint32_t *ix = decoded.indexes.get() + start;
+				if (approved == n) {
+					for (idx_t i = 0; i < n; i++) {
+						rows.set_index(i, ix[i]);
+					}
+				} else {
+					for (idx_t i = 0; i < approved; i++) {
+						rows.set_index(i, ix[sel.get_index(i)]);
+					}
+				}
+				vec.Dictionary(decoded.dictionary, rows, approved);
+				continue;
+			}
 			auto dst = FlatVector::GetDataMutable(vec);
+			if (decoded.source) {
+				StringVector::AddAuxiliaryData(vec, make_uniq<NativeMiniHolder>(decoded.source));
+			}
 			const_data_ptr_t src = decoded.values.get() + start * width;
 			if (approved == n) {
 				memcpy(dst, src, n * width);
@@ -709,8 +961,10 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			} else {
 				if (width == 4) {
 					Gather<uint32_t>(dst, src, sel, approved);
-				} else {
+				} else if (width == 8) {
 					Gather<uint64_t>(dst, src, sel, approved);
+				} else {
+					Gather<string_t>(dst, src, sel, approved);
 				}
 				if (!decoded.valid.empty()) {
 					auto &validity = FlatVector::ValidityMutable(vec);
@@ -787,6 +1041,40 @@ unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet 
 	auto multi = dynamic_cast<MultiFileBindData *>(get.bind_data.get());
 	if (!multi || !multi->file_list) {
 		return nullptr;
+	}
+	// Only the options read_openzl passes on (each handled below or by the type checks); anything else given to
+	// read_parquet (UTF-8 repair, encryption, a schema, ...) may change what it returns.
+	static const char *const kHandled[] = {"hive_partitioning",   "filename",        "union_by_name", "file_row_number",
+	                                       "hive_types_autocast", "binary_as_string"};
+	auto &signature = get.function.GetSignature();
+	for (auto &kv : get.named_parameters) {
+		bool handled = false;
+		for (auto name : kHandled) {
+			handled = handled || kv.first.GetIdentifierName() == name;
+		}
+		if (handled) {
+			continue;
+		}
+		// The binder fills in every keyword parameter's default: one still at its default isn't an option given.
+		auto index = signature.GetParameterIndexByName(kv.first);
+		if (!index.IsValid()) {
+			return nullptr;
+		}
+		auto &parameter = signature.GetParameter(index.GetIndex());
+		if (!parameter.HasDefaultValue()) {
+			return nullptr;
+		}
+		Value fallback = *parameter.GetDefaultValue();
+		try {
+			if (!fallback.IsNull() && fallback.type() != kv.second.type()) {
+				fallback = fallback.DefaultCastAs(kv.second.type());
+			}
+		} catch (std::exception &) {
+			return nullptr;
+		}
+		if (!Value::NotDistinctFrom(fallback, kv.second)) {
+			return nullptr;
+		}
 	}
 	auto &options = multi->file_options;
 	if (options.filename || options.hive_partitioning || options.union_by_name || options.file_row_number ||
