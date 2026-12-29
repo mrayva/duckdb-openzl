@@ -159,7 +159,8 @@ target_compile_options(openzl_training PRIVATE -UDEBUG) # see above
 
 set(EXTENSION_SOURCES
     src/openzl_extension.cpp src/openzl_bridge.cpp src/openzl_train_bridge.cpp
-    src/openzl_file_system.cpp src/openzl_columns.cpp src/openzl_native_scan.cpp)
+    src/openzl_file_system.cpp src/openzl_columns.cpp
+    src/openzl_native_scan.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
