@@ -147,9 +147,9 @@ bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t
                            uint32_t *indexes, std::string &dictionary, bool &dictionary_encoded,
                            std::vector<uint8_t> &valid, std::string &error);
 
-// A BYTE_ARRAY value inside a decoded buffer: 16 bytes, so a caller can turn an array of them into its own 16-byte
-// string type in place. {nullptr, 0} for a NULL.
-struct ByteArrayRef {
+// A BYTE_ARRAY value inside a decoded buffer: 16 bytes (also with 32-bit pointers, as on wasm), so a caller can turn
+// an array of them into its own 16-byte string type in place. {nullptr, 0} for a NULL.
+struct alignas(8) ByteArrayRef {
 	const char *data = nullptr;
 	uint32_t length = 0;
 	uint32_t unused = 0;
