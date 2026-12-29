@@ -833,29 +833,40 @@ them larger (34.3MB to 169.5MB for `Bid_Price` and `Sequence_Number` together).
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
-**Native scan of numeric columns** (after v0.2.1; `openzl_native_scan`, default on). Scans of local container-version-3
-archives whose columns are all fixed-width numbers no longer go through `read_parquet`: an optimizer rule swaps in a scan
-that decodes the decompressed column frames straight into DuckDB vectors. It reads INTEGER, BIGINT, UINTEGER, UBIGINT,
-FLOAT, DOUBLE, DATE, TIMESTAMP / TIMESTAMPTZ (microseconds) and DECIMAL up to 18 digits, PLAIN or dictionary-encoded, with
-or without NULLs; `EXPLAIN` shows `OPENZL_NATIVE_SCAN`. Anything else (a string or nested column in the projection or a
-filter, DECIMAL above 18 digits, SMALLINT / TINYINT, `filename`, `union_by_name`, Hive partitions, remote archives, ...)
-stays on `read_parquet` exactly as before, and so does everything with `SET openzl_native_scan = false`. What it does that
+**Native scan of numeric and string columns** (after v0.2.1; `openzl_native_scan`, default on). Scans of local
+container-version-3 archives no longer go through `read_parquet` when every column they read is one the native scan
+takes: an optimizer rule swaps in a scan that decodes the decompressed column frames straight into DuckDB vectors. It
+reads INTEGER, BIGINT, UINTEGER, UBIGINT, FLOAT, DOUBLE, DATE, TIMESTAMP / TIMESTAMPTZ (microseconds), DECIMAL up to 18
+digits, VARCHAR and BLOB, PLAIN or dictionary-encoded, with or without NULLs; `EXPLAIN` shows `OPENZL_NATIVE_SCAN`.
+Anything else (a nested column in the projection or a filter, DECIMAL above 18 digits, SMALLINT / TINYINT, JSON / ENUM
+strings, `filename`, `union_by_name`, Hive partitions, `binary_as_string`, any other `read_parquet` option set away from
+its default, remote archives, ...) stays on `read_parquet` exactly as before, and so does everything with
+`SET openzl_native_scan = false`. What it does that
 the parquet path over an archive doesn't:
 
 - *No parquet decoding in between.* Plain pages are one copy from the decompressed frame into the vector; dictionary pages
-  are unpacked eight indexes at a time and gathered from the dictionary.
+  are unpacked eight indexes at a time. Strings aren't copied at all: the vectors point into the decompressed frame,
+  which they keep alive.
+- *Dictionary vectors.* A column chunk whose pages are all dictionary-encoded comes out as DuckDB dictionary vectors
+  over the chunk's dictionary (as the parquet reader does), so grouping, hashing and joins work per dictionary entry; a
+  filter on such a column runs once per dictionary entry instead of once per row. A column chunk that is NULL throughout
+  (by its statistics) isn't decompressed at all.
 - *Decompression on DuckDB's threads only*, one frame per column at a time, into reused buffers: `SET threads` is the
   CPU it takes (the parquet path also decompresses on its read-ahead threads), and it doesn't page-fault in a fresh buffer
   per frame.
 - *Filters in the scan, and row groups skipped on statistics.* Pushed-down filters (also the dynamic ones from joins and
   top-N) run on the decoded values with DuckDB's own filter code, so results are exactly those of `read_parquet`; a row
   group whose min / max / null count rule a filter out isn't decompressed at all (not on FLOAT / DOUBLE, whose NaNs the
-  statistics leave out, nor on unsigned columns).
+  statistics leave out, nor on unsigned columns; string statistics are used under the parquet reader's rules for
+  truncated and exact values). VARCHAR values are checked for valid UTF-8, each dictionary entry once, and invalid ones
+  fail the query with the parquet reader's error.
 
 Output keeps the archive's row order, and `openzl_cache_bytes` caches its decompressed frames too. A differential test
 (random projections, filters, joins and top-N queries over synthetic archives with every supported type, NULLs, NaN and
 infinities, and over the NBBO archives of each writer version; native and `read_parquet` must agree exactly, with 1 and 8
-threads) found no difference in about 2,600 queries the native scan took. The NBBO day (`p_now.zl`, 19.6M rows), best of
+threads) found no difference in about 2,600 queries the native scan took, nor, with string columns added (dictionary,
+plain, a chunk switching from dictionary to plain, empty and non-ASCII values, all-NULL, BLOB, prefix / LIKE / length
+filters), in about 2,800 more. The NBBO day (`p_now.zl`, 19.6M rows), best of
 7, against `read_parquet` over the same archive and zstd parquet:
 
 | Query | native, 1 thread | `read_parquet`, 1 thread | zstd parquet, 1 thread | native, 8 threads | `read_parquet`, 8 threads | zstd parquet, 8 threads |
@@ -877,6 +888,22 @@ frames already decompressed (`openzl_cache_bytes` warm), the native scan is ahea
 with 8 threads: 0.006s / 0.012s / 0.005s / 0.009s / 0.002s / 0.015s / 0.096s (zstd parquet 0.014s / 0.016s / 0.025s /
 0.032s / 0.007s / 0.030s / 0.131s; `read_parquet` over the warm archive 0.017s / 0.011s / 0.017s / 0.035s / 0.005s /
 0.037s / 0.148s).
+
+String queries on the same day (8 threads, best of 3, frames not cached): native / `read_parquet` over the archive /
+zstd parquet.
+
+| Query | native | `read_parquet` | zstd parquet |
+|---|---|---|---|
+| `WHERE Symbol = 'AAPL'` | **0.003s** | 0.004s | 0.006s |
+| `WHERE Symbol ^@ 'MS'` | **0.002s** | 0.004s | 0.006s |
+| `count(DISTINCT Symbol)` | **0.006s** | 0.009s | 0.011s |
+| `GROUP BY Exchange` | **0.011s** | 0.012s | 0.014s |
+| 4 string columns grouped, filtered on a fifth | **0.019s** | 0.019s | 0.022s |
+| all 30 columns hashed | 0.616s | 0.535s | **0.414s** |
+
+The all-columns hash is the prices-as-plain-values layout again. The native scan also takes the least CPU there: 4.4s
+against `read_parquet`'s 6.5s with 8 threads, whose read-ahead threads put it ahead on wall time until DuckDB has all the
+cores (24 threads: native 0.41s, `read_parquet` 0.47s).
 
 **Faster writes.** COPY ... (FORMAT OPENZL) compresses finished chunks on background threads while the next chunk is
 staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; each in flight holds ~4x the chunk size).

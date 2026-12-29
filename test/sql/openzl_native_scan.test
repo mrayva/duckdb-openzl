@@ -1,5 +1,5 @@
 # name: test/sql/openzl_native_scan.test
-# description: the native scan of fixed-width numeric columns (swapped in for read_parquet on local chunked archives)
+# description: the native scan of numeric and string columns (swapped in for read_parquet on local chunked archives)
 # group: [sql]
 
 require openzl
@@ -43,9 +43,9 @@ SELECT openzl_chunk_count('{TEST_DIR}/ns.zl') > 1;
 true
 
 statement ok
-CREATE VIEW n AS SELECT * EXCLUDE (dec16, sm, str) FROM read_openzl('{TEST_DIR}/ns.zl');
+CREATE VIEW n AS SELECT * EXCLUDE (dec16, sm) FROM read_openzl('{TEST_DIR}/ns.zl');
 
-# The native scan takes numeric projections; strings, DECIMAL(38) and SMALLINT stay on read_parquet.
+# The native scan takes numeric and string projections; DECIMAL(38) and SMALLINT stay on read_parquet.
 query II
 EXPLAIN SELECT i, b, lc, n50, nrare, nall, u, ub, f, d, dt, ts, tstz, dec4, dec8, sorted_b FROM n WHERE b > 0;
 ----
@@ -53,6 +53,12 @@ physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
 
 query II
 EXPLAIN SELECT str FROM read_openzl('{TEST_DIR}/ns.zl');
+----
+physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+# A read_parquet option that changes what's read keeps the scan on read_parquet.
+query II
+EXPLAIN SELECT str FROM read_parquet('openzl://{TEST_DIR}/ns.zl#chunk=00', can_have_nan := true);
 ----
 physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
 
@@ -68,12 +74,12 @@ physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
 
 # Every value, NULL and special float round-trips.
 query I
-SELECT count(*) FROM (SELECT * EXCLUDE (dec16, sm, str) FROM t EXCEPT ALL SELECT * FROM n);
+SELECT count(*) FROM (SELECT * EXCLUDE (dec16, sm) FROM t EXCEPT ALL SELECT * FROM n);
 ----
 0
 
 query I
-SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm, str) FROM t);
+SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm) FROM t);
 ----
 0
 
@@ -145,6 +151,129 @@ SELECT (SELECT count(*) FROM n JOIN (VALUES (3), (5)) v(x) ON n.lc = v.x WHERE s
 ----
 true
 
+# Strings: dictionary-encoded (low cardinality), plain (unique values, also long ones that aren't inlined), with
+# NULLs, all NULL, empty, non-ASCII, BLOB; the writer falls back from dictionary to plain mid-chunk for `mixed`.
+statement ok
+CREATE TABLE s AS SELECT
+    i::INTEGER AS i,
+    ['alpha', 'beta', 'gamma', 'delta', '', 'épsilon ünïcode', 'a much longer dictionary entry, not inlined'][i % 7 + 1] AS sd,
+    CASE WHEN i % 3 = 0 THEN NULL ELSE 'v' || (i % 50) END AS sdn,
+    'unique_value_number_' || i || '_padded_out_past_the_inline_size' AS sp,
+    CASE WHEN i % 4 = 0 THEN NULL ELSE md5(i::VARCHAR) END AS spn,
+    NULL::VARCHAR AS sall,
+    CASE WHEN i < 120000 THEN 'm' || (i % 5) ELSE 'mixed_tail_' || i END AS mixed,
+    ('\x' || lpad(to_hex(i % 256), 2, '0'))::BLOB AS bl,
+    CASE WHEN i % 5 = 0 THEN NULL ELSE md5(i::VARCHAR)::BLOB END AS bln
+FROM range(200000) r(i);
+
+statement ok
+COPY s TO '{TEST_DIR}/strs.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1000000, ROW_GROUP_SIZE 10000);
+
+statement ok
+CREATE VIEW ns AS SELECT * FROM read_openzl('{TEST_DIR}/strs.zl');
+
+query II
+EXPLAIN SELECT * FROM ns;
+----
+physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query I
+SELECT count(*) FROM (SELECT * FROM s EXCEPT ALL SELECT * FROM ns);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ns EXCEPT ALL SELECT * FROM s);
+----
+0
+
+query I
+SELECT list(sd) FROM (SELECT sd FROM ns WHERE i >= 199995);
+----
+[épsilon ünïcode, 'a much longer dictionary entry, not inlined', alpha, beta, gamma]
+
+# String filters: on dictionaries (once per row group) and on plain values; those a NULL passes as well.
+foreach q sd='beta' sd<>'beta' sd='' sd>'delta' sd^@'a' sd='nope' sdn='v7' sdn>='v40' sdn<'v1' sp='unique_value_number_1234_padded_out_past_the_inline_size' sp>'unique_value_number_9' spn<'1' spn^@'ab' sall='x' mixed='m3' mixed>'mixed_tail_19' bl='\x07'::BLOB bln<'\x10'::BLOB sdn<>'v7' sd<'b'
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, sp, spn, sall, mixed, bl, bln)::HUGEINT) FROM ns WHERE {q}
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, sp, spn, sall, mixed, bl, bln)::HUGEINT) FROM s WHERE {q};
+----
+
+endloop
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE sdn IS NULL
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE sdn IS NULL;
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE sdn IS NOT NULL
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE sdn IS NOT NULL;
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE coalesce(sdn, 'v7') = 'v7'
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE coalesce(sdn, 'v7') = 'v7';
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE sall IS NULL
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE sall IS NULL;
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE spn IS NULL OR sd = 'beta'
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE spn IS NULL OR sd = 'beta';
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE sdn = 'v7' AND sd = 'beta'
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE sdn = 'v7' AND sd = 'beta';
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE sd IN ('beta', 'gamma')
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE sd IN ('beta', 'gamma');
+----
+
+query II
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM ns WHERE length(sd) > 4
+EXCEPT
+SELECT count(*), sum(hash(i, sd, sdn, spn, mixed)::HUGEINT) FROM s WHERE length(sd) > 4;
+----
+
+# Group by a dictionary-encoded column, and order kept with dictionary vectors and a filter.
+query I
+SELECT (SELECT list((sd, c) ORDER BY sd) FROM (SELECT sd, count(*) c FROM ns GROUP BY sd)) = (SELECT list((sd, c) ORDER BY sd) FROM (SELECT sd, count(*) c FROM s GROUP BY sd));
+----
+true
+
+query I
+SELECT list(i) FROM (SELECT i FROM ns WHERE sd = 'gamma' AND sdn IS NOT NULL AND i > 150000 LIMIT 4);
+----
+[150005, 150019, 150026, 150040]
+
+# binary_as_string reads a BLOB leaf as VARCHAR (which needs a UTF-8 check the native scan doesn't make for BLOB
+# leaves): left to read_parquet.
+query II
+EXPLAIN SELECT bl FROM read_openzl('{TEST_DIR}/strs.zl', binary_as_string := true);
+----
+physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query I
+SELECT count(*) FROM read_openzl('{TEST_DIR}/strs.zl', binary_as_string := true) WHERE sd = 'beta' AND bln IS NOT NULL;
+----
+22858
+
 # Turned off: the same scan goes to read_parquet.
 statement ok
 SET openzl_native_scan = false;
@@ -155,7 +284,7 @@ EXPLAIN SELECT i, b FROM n;
 physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
 
 query I
-SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm, str) FROM t);
+SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm) FROM t);
 ----
 0
 

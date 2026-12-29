@@ -101,7 +101,8 @@ struct BundleIndex {
 // (mini) holds the column chunk, which of that file's row groups it is, and the chunk's encodings and statistics.
 struct ColumnChunkStats {
 	bool has_min_max = false;
-	std::string min, max; // plain-encoded min_value / max_value
+	std::string min, max;                      // plain-encoded min_value / max_value
+	bool min_exact = false, max_exact = false; // is_min_value_exact / is_max_value_exact (else possibly truncated)
 	bool has_null_count = false;
 	int64_t null_count = 0;
 };
@@ -139,6 +140,30 @@ bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk>
 // else.
 bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
                            std::vector<uint8_t> &valid, std::string &error);
+// With `indexes` (rows entries), a chunk whose data pages are all dictionary-encoded comes back as
+// `dictionary_encoded`: indexes[i] into `dictionary` (plain values, width bytes each; its entry count for a NULL), and
+// `values` untouched.
+bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
+                           uint32_t *indexes, std::string &dictionary, bool &dictionary_encoded,
+                           std::vector<uint8_t> &valid, std::string &error);
+
+// A BYTE_ARRAY value inside a decoded buffer: 16 bytes (also with 32-bit pointers, as on wasm), so a caller can turn
+// an array of them into its own 16-byte string type in place. {nullptr, 0} for a NULL.
+struct alignas(8) ByteArrayRef {
+	const char *data = nullptr;
+	uint32_t length = 0;
+	uint32_t unused = 0;
+};
+static_assert(sizeof(ByteArrayRef) == 16, "ByteArrayRef is 16 bytes");
+// The same for a flat BYTE_ARRAY leaf: values[i] refers into `chunk` (which must outlive them). `validate`, if given,
+// checks each distinct value (each dictionary entry once, each plain value) and fails the decode on false.
+// With `indexes` (rows entries), a chunk whose data pages are all dictionary-encoded comes back as
+// `dictionary_encoded`: indexes[i] into `dictionary` (dictionary.size() for a NULL) and `values` untouched; otherwise
+// as references in `values`.
+bool DecodeByteArrayChunk(const char *chunk, size_t size, uint64_t rows, bool optional, ByteArrayRef *values,
+                          uint32_t *indexes, bool (*validate)(const char *, size_t),
+                          std::vector<ByteArrayRef> &dictionary, bool &dictionary_encoded, std::vector<uint8_t> &valid,
+                          std::string &error);
 
 // Reads a bundle's header and raw pieces with two range reads (offsets relative to the bundle). Throws Error.
 BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,
