@@ -169,9 +169,13 @@ std::string DecompressFrame(const std::string &frame, const std::string &label);
 struct Bytes {
 	std::unique_ptr<char[]> data;
 	size_t size = 0;
+	size_t capacity = 0; // bytes allocated at data
 };
 // DecompressFrame into such a buffer.
 Bytes DecompressFrameToBytes(const std::string &frame, const std::string &label);
+// The same into `out`, reusing its buffer when it is large enough (a scan decompressing frame after frame then
+// doesn't allocate -- and page-fault in -- a fresh buffer for each).
+void DecompressFrameInto(const std::string &frame, Bytes &out, const std::string &label);
 
 // Where ChunkedArchiveWriter puts its bytes. Write is called in order; then exactly one of Close/Abort.
 struct ByteSink {

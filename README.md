@@ -833,6 +833,51 @@ them larger (34.3MB to 169.5MB for `Bid_Price` and `Sequence_Number` together).
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
+**Native scan of numeric columns** (after v0.2.1; `openzl_native_scan`, default on). Scans of local container-version-3
+archives whose columns are all fixed-width numbers no longer go through `read_parquet`: an optimizer rule swaps in a scan
+that decodes the decompressed column frames straight into DuckDB vectors. It reads INTEGER, BIGINT, UINTEGER, UBIGINT,
+FLOAT, DOUBLE, DATE, TIMESTAMP / TIMESTAMPTZ (microseconds) and DECIMAL up to 18 digits, PLAIN or dictionary-encoded, with
+or without NULLs; `EXPLAIN` shows `OPENZL_NATIVE_SCAN`. Anything else (a string or nested column in the projection or a
+filter, DECIMAL above 18 digits, SMALLINT / TINYINT, `filename`, `union_by_name`, Hive partitions, remote archives, ...)
+stays on `read_parquet` exactly as before, and so does everything with `SET openzl_native_scan = false`. What it does that
+the parquet path over an archive doesn't:
+
+- *No parquet decoding in between.* Plain pages are one copy from the decompressed frame into the vector; dictionary pages
+  are unpacked eight indexes at a time and gathered from the dictionary.
+- *Decompression on DuckDB's threads only*, one frame per column at a time, into reused buffers: `SET threads` is the
+  CPU it takes (the parquet path also decompresses on its read-ahead threads), and it doesn't page-fault in a fresh buffer
+  per frame.
+- *Filters in the scan, and row groups skipped on statistics.* Pushed-down filters (also the dynamic ones from joins and
+  top-N) run on the decoded values with DuckDB's own filter code, so results are exactly those of `read_parquet`; a row
+  group whose min / max / null count rule a filter out isn't decompressed at all (not on FLOAT / DOUBLE, whose NaNs the
+  statistics leave out, nor on unsigned columns).
+
+Output keeps the archive's row order, and `openzl_cache_bytes` caches its decompressed frames too. A differential test
+(random projections, filters, joins and top-N queries over synthetic archives with every supported type, NULLs, NaN and
+infinities, and over the NBBO archives of each writer version; native and `read_parquet` must agree exactly, with 1 and 8
+threads) found no difference in about 2,600 queries the native scan took. The NBBO day (`p_now.zl`, 19.6M rows), best of
+7, against `read_parquet` over the same archive and zstd parquet:
+
+| Query | native, 1 thread | `read_parquet`, 1 thread | zstd parquet, 1 thread | native, 8 threads | `read_parquet`, 8 threads | zstd parquet, 8 threads |
+|---|---|---|---|---|---|---|
+| `sum(Bid_Price)` | 0.087s | 0.045s* | 0.062s | **0.013s** | 0.033s | 0.015s |
+| `sum(Bid_Size), sum(Offer_Size)` (dictionary) | 0.083s | 0.059s* | 0.081s | **0.014s** | 0.014s | 0.017s |
+| `WHERE Sequence_Number = 50000000` | **0.062s** | 0.054s* | 0.132s | **0.012s** | 0.051s | 0.025s |
+| `WHERE Sequence_Number BETWEEN ...` | 0.145s | 0.079s* | 0.179s | **0.030s** | 0.084s | 0.034s |
+| `ORDER BY Bid_Price DESC LIMIT 10` | **0.005s** | 0.011s | 0.009s | **0.004s** | 0.008s | 0.007s |
+| 4 columns, `WHERE Bid_Size > 5` | 0.226s | 0.121s* | 0.180s | 0.043s | 0.068s | **0.032s** |
+| 10 numeric columns hashed | 0.893s | 0.534s* | 0.850s | 0.209s | 0.263s | **0.133s** |
+
+\* With one DuckDB thread the parquet path still decompresses on its read-ahead threads (about twice the CPU time of the
+native scan for `sum(Bid_Price)`). Where zstd parquet stays ahead it's the archive's layout, not the scan: OpenZL stores
+the NBBO prices as plain 8-byte values (they compress smaller that way) where zstd parquet keeps them as dictionaries,
+so the archive decompresses 157MB per price column against parquet's ~16MB of dictionary indexes, and DuckDB hashes a
+dictionary vector per dictionary entry. A higher `DICTIONARY_SIZE_LIMIT` (above) trades size for that speed. With the
+frames already decompressed (`openzl_cache_bytes` warm), the native scan is ahead of zstd parquet on every one of these
+with 8 threads: 0.006s / 0.012s / 0.005s / 0.009s / 0.002s / 0.015s / 0.096s (zstd parquet 0.014s / 0.016s / 0.025s /
+0.032s / 0.007s / 0.030s / 0.131s; `read_parquet` over the warm archive 0.017s / 0.011s / 0.017s / 0.035s / 0.005s /
+0.037s / 0.148s).
+
 **Faster writes.** COPY ... (FORMAT OPENZL) compresses finished chunks on background threads while the next chunk is
 staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; each in flight holds ~4x the chunk size).
 The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet

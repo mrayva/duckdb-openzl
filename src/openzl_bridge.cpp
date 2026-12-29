@@ -235,6 +235,7 @@ Bytes DecompressFrameToBytes(const std::string &frame, const std::string &label)
 	try {
 		const size_t capacity = openzl::FrameInfo(frame).outputContentSize(0);
 		out.data.reset(new char[capacity ? capacity : 1]); // default-initialized: no zero-fill
+		out.capacity = capacity ? capacity : 1;
 		out.size = WithDCtx<size_t>(frame, [&](openzl::DCtx &dctx) {
 			return dctx.decompressSerial(openzl::poly::span<char>(out.data.get(), capacity), frame);
 		});
@@ -243,6 +244,27 @@ Bytes DecompressFrameToBytes(const std::string &frame, const std::string &label)
 		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
 	}
 	return out;
+}
+
+void DecompressFrameInto(const std::string &frame, Bytes &out, const std::string &label) {
+	if (IsColumnBundle(frame)) {
+		out = DecompressFrameToBytes(frame, label);
+		return;
+	}
+	try {
+		const size_t capacity = openzl::FrameInfo(frame).outputContentSize(0);
+		if (!out.data || out.capacity < capacity) {
+			const size_t grown = capacity + capacity / 8 + 1; // a little slack: frames of a column vary in size
+			out.data.reset(new char[grown]);
+			out.capacity = grown;
+		}
+		out.size = WithDCtx<size_t>(frame, [&](openzl::DCtx &dctx) {
+			return dctx.decompressSerial(openzl::poly::span<char>(out.data.get(), capacity), frame);
+		});
+	} catch (const std::exception &e) {
+		ThrowIfNewer(frame.substr(0, 8), label);
+		throw Error("openzl_bridge: decompress failed for " + label + ": " + e.what());
+	}
 }
 
 size_t ChunkCount(const std::string &path) {

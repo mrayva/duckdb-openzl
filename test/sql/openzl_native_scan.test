@@ -1,0 +1,163 @@
+# name: test/sql/openzl_native_scan.test
+# description: the native scan of fixed-width numeric columns (swapped in for read_parquet on local chunked archives)
+# group: [sql]
+
+require openzl
+
+require parquet
+
+# Every type the native scan reads (plain and dictionary-encoded, with and without NULLs, NaN / infinities / -0.0),
+# plus types it leaves to read_parquet.
+statement ok
+CREATE TABLE t AS SELECT
+    i::INTEGER AS i,
+    (hash(i) % 1000000000)::BIGINT - 500000000 AS b,
+    (i % 7)::INTEGER AS lc,
+    CASE WHEN i % 2 = 0 THEN NULL ELSE (hash(i * 5) % 100000)::BIGINT END AS n50,
+    CASE WHEN i % 997 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS nrare,
+    NULL::BIGINT AS nall,
+    (hash(i * 7) % 4000000000)::UINTEGER AS u,
+    hash(i * 11)::UBIGINT AS ub,
+    CASE WHEN i % 1000 = 1 THEN 'nan'::FLOAT WHEN i % 1000 = 2 THEN '-0.0'::FLOAT
+         ELSE (hash(i * 13) % 200000)::FLOAT / 7 - 10000 END AS f,
+    CASE WHEN i % 5000 = 3 THEN 'nan'::DOUBLE WHEN i % 5000 = 4 THEN 'inf'::DOUBLE
+         WHEN i % 5000 = 5 THEN '-inf'::DOUBLE WHEN i % 5000 = 6 THEN NULL
+         ELSE (hash(i * 17) % 2000000)::DOUBLE / 3 - 300000 END AS d,
+    DATE '2000-01-01' + (hash(i * 19) % 9000)::INTEGER AS dt,
+    TIMESTAMP '2020-01-01' + to_microseconds((hash(i * 23) % 100000000000)::BIGINT) AS ts,
+    (TIMESTAMP '2021-01-01' + to_microseconds((hash(i * 29) % 100000000000)::BIGINT))::TIMESTAMPTZ AS tstz,
+    ((hash(i * 31) % 100000000)::BIGINT / 100::DECIMAL(9,2))::DECIMAL(9,2) AS dec4,
+    ((hash(i * 37) % 1000000000000)::BIGINT / 10000::DECIMAL(18,4))::DECIMAL(18,4) AS dec8,
+    (hash(i * 41) % 1000000)::DECIMAL(38,2) AS dec16,
+    (i % 300)::SMALLINT AS sm,
+    'k' || (i % 1000) AS str,
+    (i // 1000)::BIGINT AS sorted_b
+FROM range(200000) r(i);
+
+statement ok
+COPY t TO '{TEST_DIR}/ns.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1000000, ROW_GROUP_SIZE 10000);
+
+query I
+SELECT openzl_chunk_count('{TEST_DIR}/ns.zl') > 1;
+----
+true
+
+statement ok
+CREATE VIEW n AS SELECT * EXCLUDE (dec16, sm, str) FROM read_openzl('{TEST_DIR}/ns.zl');
+
+# The native scan takes numeric projections; strings, DECIMAL(38) and SMALLINT stay on read_parquet.
+query II
+EXPLAIN SELECT i, b, lc, n50, nrare, nall, u, ub, f, d, dt, ts, tstz, dec4, dec8, sorted_b FROM n WHERE b > 0;
+----
+physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query II
+EXPLAIN SELECT str FROM read_openzl('{TEST_DIR}/ns.zl');
+----
+physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query II
+EXPLAIN SELECT i, dec16 FROM read_openzl('{TEST_DIR}/ns.zl');
+----
+physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query II
+EXPLAIN SELECT i, filename FROM read_openzl('{TEST_DIR}/ns.zl');
+----
+physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+# Every value, NULL and special float round-trips.
+query I
+SELECT count(*) FROM (SELECT * EXCLUDE (dec16, sm, str) FROM t EXCEPT ALL SELECT * FROM n);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm, str) FROM t);
+----
+0
+
+# Insertion order is kept.
+query I
+SELECT list(i) FROM (SELECT i FROM n WHERE i % 7 = 3 AND i > 150000 LIMIT 4);
+----
+[150006, 150013, 150020, 150027]
+
+query I
+SELECT count(*) FROM (SELECT i, lag(i) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) p FROM (SELECT i FROM n)) WHERE p >= i;
+----
+0
+
+# Filters (applied in the scan, and row groups skipped by their statistics) match the same query on the table.
+foreach q b<-1000 b>=-400000000 sorted_b=42 sorted_b>=190 sorted_b<3 lc=3 lc<>3 n50>99000 n50<10 nrare=12 nall=1 u>3000000000 ub<1000000000000000000 dt>='2020-01-01' ts<'2020-02-01' tstz>'2023-01-01' dec4<1000.50 dec8>=50000000.0001 f<-9999
+
+query II
+SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, dec4, dec8)::HUGEINT) FROM n WHERE {q}
+EXCEPT
+SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, dec4, dec8)::HUGEINT) FROM t WHERE {q};
+----
+
+endloop
+
+foreach q isnan(d) d='inf'::DOUBLE d>'inf'::DOUBLE d>=1e300 f='-0.0'::FLOAT isnan(f) f<0 n50<>n50
+
+query II
+SELECT count(*), sum(hash(i, f, d, n50)::HUGEINT) FROM n WHERE {q}
+EXCEPT
+SELECT count(*), sum(hash(i, f, d, n50)::HUGEINT) FROM t WHERE {q};
+----
+
+endloop
+
+query I
+SELECT (SELECT count(*) FROM n WHERE n50 IS NULL AND nrare IS NOT NULL) = (SELECT count(*) FROM t WHERE n50 IS NULL AND nrare IS NOT NULL);
+----
+true
+
+query I
+SELECT (SELECT sum(i) FROM n WHERE nrare IS NULL OR d IS NULL) = (SELECT sum(i) FROM t WHERE nrare IS NULL OR d IS NULL);
+----
+true
+
+query I
+SELECT count(*) FROM n WHERE nall IS NOT NULL;
+----
+0
+
+query I
+SELECT count(*) FROM n WHERE nall IS NULL;
+----
+200000
+
+# A filter on a column that isn't returned, several filters, a top-N (dynamic filter) and a join.
+query I
+SELECT (SELECT sum(i) FROM n WHERE lc = 2 AND sorted_b BETWEEN 10 AND 20 AND d > 0) = (SELECT sum(i) FROM t WHERE lc = 2 AND sorted_b BETWEEN 10 AND 20 AND d > 0);
+----
+true
+
+query I
+SELECT (SELECT list(b ORDER BY b) FROM (SELECT b FROM n ORDER BY b DESC LIMIT 5)) = (SELECT list(b ORDER BY b) FROM (SELECT b FROM t ORDER BY b DESC LIMIT 5));
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM n JOIN (VALUES (3), (5)) v(x) ON n.lc = v.x WHERE sorted_b < 50) = (SELECT count(*) FROM t WHERE lc IN (3, 5) AND sorted_b < 50);
+----
+true
+
+# Turned off: the same scan goes to read_parquet.
+statement ok
+SET openzl_native_scan = false;
+
+query II
+EXPLAIN SELECT i, b FROM n;
+----
+physical_plan	<!REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query I
+SELECT count(*) FROM (SELECT * FROM n EXCEPT ALL SELECT * EXCLUDE (dec16, sm, str) FROM t);
+----
+0
+
+statement ok
+RESET openzl_native_scan;

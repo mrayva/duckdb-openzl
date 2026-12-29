@@ -1932,6 +1932,8 @@ static CopyFunction GetOpenzlCopyFunction() {
 	return function;
 }
 
+void RegisterOpenzlNativeScan(DBConfig &config); // openzl_native_scan.cpp
+
 static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("openzl_decompress", {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, OpenzlDecompressFun));
@@ -1984,6 +1986,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	fs.RegisterSubSystem(make_uniq<OpenzlBufferFileSystem>());
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	RegisterOpenzlNativeScan(config);
 	config.AddExtensionOption("openzl_max_compress_bytes",
 	                          "Refuse to OpenZL-compress a single canonical-parquet input larger than this many bytes "
 	                          "(memory guard: compression peaks at ~4x the input in RAM). Default 500000000 (OpenZL's "

@@ -85,6 +85,9 @@ class TReader {
 public:
 	TReader(const uint8_t *p, size_t n) : p_(p), end_(p + n) {
 	}
+	const uint8_t *Pos() const {
+		return p_;
+	}
 	TValue ReadStruct(int depth = 0) {
 		if (depth > 32) {
 			throw Malformed();
@@ -410,6 +413,502 @@ bool SchemaFields(const TValue &schema, std::vector<SchemaField> &fields, size_t
 	return pos == schema.elems.size() && n_leaves > 0;
 }
 } // namespace
+
+bool ParquetLeaves(const std::string &footer, std::vector<ParquetLeaf> &out) {
+	out.clear();
+	if (footer.size() < 12 || footer.compare(footer.size() - 4, 4, "PAR1") != 0) {
+		return false;
+	}
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(footer.data()), footer.size() - 8);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	auto schema = meta.Field(fmd::SCHEMA);
+	std::vector<SchemaField> fields;
+	size_t n_leaves = 0;
+	if (!schema || !SchemaFields(*schema, fields, n_leaves)) {
+		return false;
+	}
+	for (auto &field : fields) {
+		for (size_t e = field.schema_begin; e < field.schema_end; e++) {
+			auto &element = schema->elems[e];
+			auto nc = element.Field(se::NUM_CHILDREN);
+			if (nc && nc->i > 0) {
+				continue;
+			}
+			ParquetLeaf leaf;
+			if (field.schema_end - field.schema_begin == 1) {
+				if (auto name = element.Field(4)) {
+					leaf.name = name->bin;
+				}
+			}
+			auto get = [&](int16_t id, int64_t dflt) {
+				auto f = element.Field(id);
+				return f ? f->i : dflt;
+			};
+			leaf.physical_type = get(1, -1);
+			leaf.repetition = get(3, 0);
+			leaf.converted_type = get(6, -1);
+			leaf.scale = get(7, 0);
+			leaf.precision = get(8, 0);
+			leaf.has_logical_type = element.Field(10) != nullptr;
+			out.push_back(std::move(leaf));
+		}
+	}
+	return out.size() == n_leaves;
+}
+
+namespace {
+// Parquet thrift field ids of the page headers and statistics the native scan reads.
+namespace ph { // PageHeader
+constexpr int16_t TYPE = 1, COMPRESSED_PAGE_SIZE = 3, DATA_PAGE_HEADER = 5, DICTIONARY_PAGE_HEADER = 7,
+                  DATA_PAGE_HEADER_V2 = 8;
+constexpr int64_t DATA_PAGE = 0, DICTIONARY_PAGE = 2, DATA_PAGE_V2 = 3;
+} // namespace ph
+namespace dph { // DataPageHeader
+constexpr int16_t NUM_VALUES = 1, ENCODING = 2;
+}
+namespace dph2 { // DataPageHeaderV2
+constexpr int16_t NUM_VALUES = 1, NUM_NULLS = 2, NUM_ROWS = 3, ENCODING = 4, DEF_LENGTH = 5, REP_LENGTH = 6,
+                  IS_COMPRESSED = 7;
+}
+namespace dictph { // DictionaryPageHeader
+constexpr int16_t NUM_VALUES = 1, ENCODING = 2;
+}
+namespace st { // Statistics
+constexpr int16_t NULL_COUNT = 3, MAX_VALUE = 5, MIN_VALUE = 6;
+}
+constexpr int64_t ENC_PLAIN = 0, ENC_PLAIN_DICTIONARY = 2, ENC_RLE = 3, ENC_BIT_PACKED = 4, ENC_RLE_DICTIONARY = 8;
+
+// Unpacks one bit-packed group of 8 values of `bit_width` (<= 32) bits, LSB first. `in` must have bit_width + 8
+// readable bytes (the 64-bit loads read past the group).
+inline void Unpack8(const uint8_t *in, uint32_t bit_width, uint32_t *out) {
+	const uint64_t mask = (uint64_t(1) << bit_width) - 1;
+	for (uint32_t k = 0; k < 8; k++) {
+		const uint32_t bit = k * bit_width;
+		uint64_t w;
+		memcpy(&w, in + (bit >> 3), 8);
+		out[k] = static_cast<uint32_t>((w >> (bit & 7)) & mask);
+	}
+}
+
+// Reads an RLE / bit-packed hybrid run sequence of `count` values of `bit_width` bits into out[0..count). False if
+// the bytes run out or are malformed.
+bool DecodeHybrid(const uint8_t *&p, const uint8_t *end, uint32_t bit_width, uint64_t count, uint32_t *out) {
+	if (bit_width > 32) {
+		return false;
+	}
+	const uint32_t value_bytes = (bit_width + 7) / 8;
+	uint64_t done = 0;
+	while (done < count) {
+		uint64_t header = 0;
+		int shift = 0;
+		while (true) {
+			if (p >= end || shift > 56) {
+				return false;
+			}
+			const uint8_t b = *p++;
+			header |= static_cast<uint64_t>(b & 0x7F) << shift;
+			if (!(b & 0x80)) {
+				break;
+			}
+			shift += 7;
+		}
+		if (header & 1) {
+			// Bit-packed: groups of 8 values, bit_width bytes per group.
+			const uint64_t groups = header >> 1;
+			if (bit_width && groups > static_cast<uint64_t>(end - p) / bit_width) {
+				return false;
+			}
+			const uint8_t *g = p;
+			for (uint64_t grp = 0; grp < groups && done < count; grp++, g += bit_width) {
+				uint32_t tmp[8];
+				uint32_t *dst = done + 8 <= count ? out + done : tmp;
+				if (static_cast<uint64_t>(end - g) >= bit_width + 8) {
+					Unpack8(g, bit_width, dst);
+				} else {
+					uint8_t pad[48] = {0};
+					memcpy(pad, g, bit_width);
+					Unpack8(pad, bit_width, dst);
+				}
+				if (dst == tmp) {
+					memcpy(out + done, tmp, (count - done) * sizeof(uint32_t));
+					done = count;
+				} else {
+					done += 8;
+				}
+			}
+			p += groups * bit_width;
+		} else {
+			const uint64_t run = header >> 1;
+			if (static_cast<uint64_t>(end - p) < value_bytes) {
+				return false;
+			}
+			uint32_t v = 0;
+			for (uint32_t b = 0; b < value_bytes; b++) {
+				v |= static_cast<uint32_t>(p[b]) << (8 * b);
+			}
+			p += value_bytes;
+			const uint64_t n = std::min<uint64_t>(run, count - done);
+			std::fill(out + done, out + done + n, v);
+			done += n;
+		}
+	}
+	return true;
+}
+
+// dst[k] = dict[idx[k]] for the rows with a value (levels[k] != 0, or all when levels is null), zero for the rest.
+// False if an index is out of range.
+template <class T>
+bool GatherDictionary(const char *dict_bytes, uint64_t dict_count, const uint32_t *idx, const uint32_t *levels,
+                      uint64_t num_values, char *dst_bytes, std::vector<uint8_t> &valid, uint64_t row) {
+	const T *dict = reinterpret_cast<const T *>(dict_bytes);
+	T *dst = reinterpret_cast<T *>(dst_bytes);
+	if (!levels) {
+		uint32_t bad = 0;
+		for (uint64_t k = 0; k < num_values; k++) {
+			const uint32_t i = idx[k];
+			bad |= i >= dict_count;
+			dst[k] = dict[i < dict_count ? i : 0];
+		}
+		return !bad;
+	}
+	uint64_t next = 0;
+	for (uint64_t k = 0; k < num_values; k++) {
+		if (!levels[k]) {
+			dst[k] = T(0);
+			valid[row + k] = 0;
+			continue;
+		}
+		const uint32_t i = idx[next++];
+		if (i >= dict_count) {
+			return false;
+		}
+		dst[k] = dict[i];
+	}
+	return true;
+}
+
+bool StatsOf(TValue &md, ColumnChunkStats &out) {
+	auto stats = md.Field(12);
+	if (!stats) {
+		return true;
+	}
+	if (auto nc = stats->Field(st::NULL_COUNT)) {
+		out.has_null_count = true;
+		out.null_count = nc->i;
+	}
+	auto mn = stats->Field(st::MIN_VALUE);
+	auto mx = stats->Field(st::MAX_VALUE);
+	if (mn && mx) {
+		out.has_min_max = true;
+		out.min = mn->bin;
+		out.max = mx->bin;
+	}
+	return true;
+}
+} // namespace
+
+bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, ChunkLayout &out) {
+	out = ChunkLayout();
+	if (!ParquetLeaves(footer, out.leaves)) {
+		return false;
+	}
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(footer.data()), footer.size() - 8);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	auto row_groups = meta.Field(fmd::ROW_GROUPS);
+	if (!row_groups) {
+		return false;
+	}
+	out.minis = index.columns;
+	// Row groups per mini so far: a mini holds its column's chunks of consecutive row groups, in order.
+	std::vector<uint64_t> seen(index.columns.size(), 0);
+	for (auto &group : row_groups->elems) {
+		RowGroupLayout layout;
+		auto nr = group.Field(rg::NUM_ROWS);
+		auto cols = group.Field(rg::COLUMNS);
+		if (!nr || nr->i < 0 || !cols || cols->elems.size() != out.leaves.size()) {
+			return false;
+		}
+		layout.num_rows = static_cast<uint64_t>(nr->i);
+		std::vector<char> counted(index.columns.size(), 0);
+		for (auto &chunk : cols->elems) {
+			ColumnChunkLayout c;
+			auto md = chunk.Field(cc::META_DATA);
+			if (!md) {
+				return false;
+			}
+			auto dpo = md->Field(cmd::DATA_PAGE_OFFSET);
+			auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+			if (!dpo || dpo->i < 0) {
+				return false;
+			}
+			const uint64_t start =
+			    (dio && dio->i > 0 && dio->i < dpo->i) ? static_cast<uint64_t>(dio->i) : static_cast<uint64_t>(dpo->i);
+			auto seg = std::upper_bound(index.segments.begin(), index.segments.end(), start,
+			                            [](uint64_t loc, const ColumnSegment &s) { return loc < s.logical_start; });
+			if (seg == index.segments.begin()) {
+				return false;
+			}
+			--seg;
+			if (start >= seg->logical_start + seg->length || seg->column >= index.columns.size()) {
+				return false;
+			}
+			c.mini = seg->column;
+			if (!counted[c.mini]) {
+				counted[c.mini] = 1;
+				seen[c.mini]++;
+			}
+			c.mini_row_group = seen[c.mini] - 1;
+			if (auto codec = md->Field(4)) {
+				c.codec = codec->i;
+			}
+			if (auto encodings = md->Field(cmd::ENCODINGS)) {
+				for (auto &e : encodings->elems) {
+					c.encodings.push_back(e.i);
+				}
+			}
+			StatsOf(*md, c.stats);
+			layout.columns.push_back(std::move(c));
+		}
+		out.row_groups.push_back(std::move(layout));
+	}
+	return true;
+}
+
+bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk> &out) {
+	out.clear();
+	if (size < 12 || memcmp(file, "PAR1", 4) != 0 || memcmp(file + size - 4, "PAR1", 4) != 0) {
+		return false;
+	}
+	uint32_t footer_len = 0;
+	memcpy(&footer_len, file + size - 8, 4);
+	if (footer_len == 0 || footer_len > size - 12) {
+		return false;
+	}
+	const size_t footer_start = size - 8 - footer_len;
+	TValue meta;
+	try {
+		TReader reader(reinterpret_cast<const uint8_t *>(file) + footer_start, footer_len);
+		meta = reader.ReadStruct();
+	} catch (const Malformed &) {
+		return false;
+	}
+	auto row_groups = meta.Field(fmd::ROW_GROUPS);
+	if (!row_groups) {
+		return false;
+	}
+	for (auto &group : row_groups->elems) {
+		auto cols = group.Field(rg::COLUMNS);
+		auto nr = group.Field(rg::NUM_ROWS);
+		if (!cols || cols->elems.size() != 1 || !nr || nr->i < 0) {
+			return false; // single-leaf files only
+		}
+		auto md = cols->elems[0].Field(cc::META_DATA);
+		if (!md) {
+			return false;
+		}
+		auto dpo = md->Field(cmd::DATA_PAGE_OFFSET);
+		auto dio = md->Field(cmd::DICTIONARY_PAGE_OFFSET);
+		auto tcs = md->Field(cmd::TOTAL_COMPRESSED_SIZE);
+		if (!dpo || !tcs || dpo->i < 4 || tcs->i < 0) {
+			return false;
+		}
+		ColumnFileChunk chunk;
+		chunk.offset =
+		    (dio && dio->i >= 4 && dio->i < dpo->i) ? static_cast<uint64_t>(dio->i) : static_cast<uint64_t>(dpo->i);
+		chunk.size = static_cast<uint64_t>(tcs->i);
+		chunk.num_rows = static_cast<uint64_t>(nr->i);
+		if (chunk.offset + chunk.size > footer_start) {
+			return false;
+		}
+		out.push_back(chunk);
+	}
+	return true;
+}
+
+bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
+                           std::vector<uint8_t> &valid, std::string &error) {
+	valid.clear();
+	const uint8_t *p = reinterpret_cast<const uint8_t *>(chunk);
+	const uint8_t *chunk_end = p + size;
+	std::string dictionary; // dictionary page values, plain-encoded
+	uint64_t dictionary_count = 0;
+	uint64_t row = 0;
+	std::vector<uint32_t> levels, indices;
+	auto fail = [&](const char *why) {
+		error = why;
+		return false;
+	};
+	while (row < rows) {
+		if (p >= chunk_end) {
+			return fail("column chunk ends before its rows");
+		}
+		TValue header;
+		const uint8_t *data;
+		try {
+			TReader reader(p, static_cast<size_t>(chunk_end - p));
+			header = reader.ReadStruct();
+			data = reader.Pos();
+		} catch (const Malformed &) {
+			return fail("malformed page header");
+		}
+		auto type = header.Field(ph::TYPE);
+		auto csize = header.Field(ph::COMPRESSED_PAGE_SIZE);
+		if (!type || !csize || csize->i < 0 ||
+		    static_cast<uint64_t>(chunk_end - data) < static_cast<uint64_t>(csize->i)) {
+			return fail("malformed page header");
+		}
+		const uint8_t *page_end = data + csize->i;
+		p = page_end;
+		if (type->i == ph::DICTIONARY_PAGE) {
+			auto dh = header.Field(ph::DICTIONARY_PAGE_HEADER);
+			auto nv = dh ? dh->Field(dictph::NUM_VALUES) : nullptr;
+			auto enc = dh ? dh->Field(dictph::ENCODING) : nullptr;
+			if (!nv || nv->i < 0 || (enc && enc->i != ENC_PLAIN && enc->i != ENC_PLAIN_DICTIONARY)) {
+				return fail("unsupported dictionary page");
+			}
+			dictionary_count = static_cast<uint64_t>(nv->i);
+			if (static_cast<uint64_t>(page_end - data) < dictionary_count * width) {
+				return fail("short dictionary page");
+			}
+			dictionary.assign(reinterpret_cast<const char *>(data), dictionary_count * width);
+			continue;
+		}
+		uint64_t num_values;
+		int64_t encoding;
+		const uint8_t *def_begin = nullptr, *def_end = nullptr, *values_begin;
+		if (type->i == ph::DATA_PAGE) {
+			auto dh = header.Field(ph::DATA_PAGE_HEADER);
+			auto nv = dh ? dh->Field(dph::NUM_VALUES) : nullptr;
+			auto enc = dh ? dh->Field(dph::ENCODING) : nullptr;
+			if (!nv || nv->i < 0 || !enc) {
+				return fail("malformed data page header");
+			}
+			num_values = static_cast<uint64_t>(nv->i);
+			encoding = enc->i;
+			values_begin = data;
+			if (optional) {
+				if (page_end - data < 4) {
+					return fail("short definition levels");
+				}
+				uint32_t def_len = 0;
+				memcpy(&def_len, data, 4);
+				if (static_cast<uint64_t>(page_end - data - 4) < def_len) {
+					return fail("short definition levels");
+				}
+				def_begin = data + 4;
+				def_end = def_begin + def_len;
+				values_begin = def_end;
+			}
+		} else if (type->i == ph::DATA_PAGE_V2) {
+			auto dh = header.Field(ph::DATA_PAGE_HEADER_V2);
+			auto nv = dh ? dh->Field(dph2::NUM_VALUES) : nullptr;
+			auto nr = dh ? dh->Field(dph2::NUM_ROWS) : nullptr;
+			auto enc = dh ? dh->Field(dph2::ENCODING) : nullptr;
+			auto dl = dh ? dh->Field(dph2::DEF_LENGTH) : nullptr;
+			auto rl = dh ? dh->Field(dph2::REP_LENGTH) : nullptr;
+			auto compressed = dh ? dh->Field(dph2::IS_COMPRESSED) : nullptr;
+			if (!nv || nv->i < 0 || !enc || !dl || dl->i < 0 || (rl && rl->i != 0) || (nr && nr->i != nv->i)) {
+				return fail("unsupported V2 data page");
+			}
+			// is_compressed defaults to true, but the archive's column chunks are uncompressed (codec checked by the
+			// caller): the flag carries no meaning then.
+			(void)compressed;
+			num_values = static_cast<uint64_t>(nv->i);
+			encoding = enc->i;
+			if (static_cast<uint64_t>(page_end - data) < static_cast<uint64_t>(dl->i)) {
+				return fail("short definition levels");
+			}
+			if (optional) {
+				def_begin = data;
+				def_end = data + dl->i;
+			} else if (dl->i != 0) {
+				return fail("definition levels in a required column");
+			}
+			values_begin = data + dl->i;
+		} else {
+			return fail("unsupported page type");
+		}
+		if (num_values > rows - row) {
+			return fail("page has more values than its row group");
+		}
+		// Definition levels (max level 1): which rows have values.
+		uint64_t non_null = num_values;
+		const uint8_t *def_bits = nullptr;
+		if (optional) {
+			levels.resize(num_values);
+			const uint8_t *q = def_begin;
+			if (!DecodeHybrid(q, def_end, 1, num_values, levels.data())) {
+				return fail("malformed definition levels");
+			}
+			non_null = 0;
+			for (uint64_t k = 0; k < num_values; k++) {
+				non_null += levels[k] != 0;
+			}
+			if (non_null != num_values) {
+				if (valid.empty()) {
+					valid.assign(rows, 1);
+				}
+				def_bits = reinterpret_cast<const uint8_t *>(levels.data()); // marker: use `levels`
+			}
+		}
+		char *dst = values + row * width;
+		if (encoding == ENC_PLAIN) {
+			if (static_cast<uint64_t>(page_end - values_begin) < non_null * width) {
+				return fail("short plain values");
+			}
+			if (!def_bits) {
+				memcpy(dst, values_begin, non_null * width);
+			} else {
+				const char *src = reinterpret_cast<const char *>(values_begin);
+				for (uint64_t k = 0; k < num_values; k++) {
+					if (levels[k]) {
+						memcpy(dst + k * width, src, width);
+						src += width;
+					} else {
+						memset(dst + k * width, 0, width);
+						valid[row + k] = 0;
+					}
+				}
+			}
+		} else if (encoding == ENC_RLE_DICTIONARY || encoding == ENC_PLAIN_DICTIONARY) {
+			if (dictionary.empty() && non_null > 0) {
+				return fail("dictionary-encoded page without a dictionary");
+			}
+			const uint8_t *q = values_begin;
+			if (q >= page_end && non_null > 0) {
+				return fail("short dictionary indices");
+			}
+			const uint32_t bit_width = non_null > 0 ? *q++ : 0;
+			indices.resize(non_null);
+			if (non_null > 0 && !DecodeHybrid(q, page_end, bit_width, non_null, indices.data())) {
+				return fail("malformed dictionary indices");
+			}
+			const uint32_t *lv = def_bits ? levels.data() : nullptr;
+			const bool ok = width == 4 ? GatherDictionary<uint32_t>(dictionary.data(), dictionary_count, indices.data(),
+			                                                        lv, num_values, dst, valid, row)
+			                : width == 8 ? GatherDictionary<uint64_t>(dictionary.data(), dictionary_count,
+			                                                          indices.data(), lv, num_values, dst, valid, row)
+			                             : false;
+			if (!ok) {
+				return fail("dictionary index out of range");
+			}
+		} else {
+			return fail("unsupported value encoding");
+		}
+		row += num_values;
+	}
+	return true;
+}
 
 bool MergeParquetColumns(const std::vector<const std::string *> &parts,
                          const std::vector<std::pair<size_t, size_t>> &order, std::string &out) {

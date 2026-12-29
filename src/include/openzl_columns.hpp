@@ -66,6 +66,18 @@ bool SplitParquetColumns(const std::string &parquet, ColumnSplit &out, size_t co
 bool MergeParquetColumns(const std::vector<const std::string *> &parts,
                          const std::vector<std::pair<size_t, size_t>> &order, std::string &out);
 
+// A parquet leaf column as its footer's schema describes it (native scan).
+struct ParquetLeaf {
+	std::string name;            // the top-level field's name ("" for a leaf nested inside a group)
+	int64_t physical_type = -1;  // parquet Type: 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, ...
+	int64_t converted_type = -1; // parquet ConvertedType, -1 if absent (5 = DECIMAL)
+	int64_t scale = 0, precision = 0;
+	int64_t repetition = 0; // 0 REQUIRED, 1 OPTIONAL, 2 REPEATED
+	bool has_logical_type = false;
+};
+// The leaves of a parquet footer (FileMetaData, its 4-byte length and "PAR1"), depth-first. False if malformed.
+bool ParquetLeaves(const std::string &footer, std::vector<ParquetLeaf> &out);
+
 // Lays out a bundle from a split and the compressed frame of each single-column file (same order as split.minis).
 std::string BuildColumnBundle(const ColumnSplit &split, const std::vector<std::string> &frames);
 
@@ -84,6 +96,49 @@ struct BundleIndex {
 	uint64_t header_length = 0;
 	uint64_t total_size = 0; // logical (original parquet) size
 };
+
+// The native scan's view of a column bundle (one chunk of an archive): per row group and leaf, which column file
+// (mini) holds the column chunk, which of that file's row groups it is, and the chunk's encodings and statistics.
+struct ColumnChunkStats {
+	bool has_min_max = false;
+	std::string min, max; // plain-encoded min_value / max_value
+	bool has_null_count = false;
+	int64_t null_count = 0;
+};
+struct ColumnChunkLayout {
+	uint64_t mini = 0;           // index into the bundle's columns (BundleIndex::columns)
+	uint64_t mini_row_group = 0; // row group within that column file
+	int64_t codec = 0;           // parquet CompressionCodec (0 = uncompressed)
+	std::vector<int64_t> encodings;
+	ColumnChunkStats stats;
+};
+struct RowGroupLayout {
+	uint64_t num_rows = 0;
+	std::vector<ColumnChunkLayout> columns; // per leaf
+};
+struct ChunkLayout {
+	std::vector<ParquetLeaf> leaves;
+	std::vector<RowGroupLayout> row_groups;
+	std::vector<BundleColumn> minis; // frame offset / length / decompressed size, relative to the bundle
+};
+// From a bundle's index and its stored parquet footer (FileMetaData, its 4-byte length and "PAR1"). False if they
+// don't describe each other.
+bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, ChunkLayout &out);
+
+// The column chunks of a decompressed single-leaf column file (mini), one per row group: where they start (the
+// dictionary page if any) and how many bytes and rows they hold. False if it isn't one.
+struct ColumnFileChunk {
+	uint64_t offset = 0, size = 0, num_rows = 0;
+};
+bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk> &out);
+
+// Decodes one uncompressed column chunk of a flat leaf of fixed-width values (`width` bytes: INT32, INT64, FLOAT,
+// DOUBLE) -- PLAIN or dictionary-encoded (PLAIN dictionary), V1 or V2 data pages -- into values[0..rows * width):
+// row i's value at i * width, zero for a NULL. `valid` stays empty when no row is NULL, else gets one byte per row
+// (1 = has a value). `optional`: the leaf is OPTIONAL (has definition levels). False with `error` set for anything
+// else.
+bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
+                           std::vector<uint8_t> &valid, std::string &error);
 
 // Reads a bundle's header and raw pieces with two range reads (offsets relative to the bundle). Throws Error.
 BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,

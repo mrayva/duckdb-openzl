@@ -1,0 +1,929 @@
+// Native scan of chunked OpenZL archives (container version 3): decodes fixed-width numeric columns straight from the
+// decompressed column frames into DuckDB vectors, instead of serving the canonical parquet bytes to read_parquet.
+//
+// It is not called directly: an optimizer rule (OpenzlNativeScanOptimize) swaps it in for a read_parquet scan of
+// local openzl:// chunks when every column the scan reads is a flat INT32/INT64/FLOAT/DOUBLE leaf that maps onto
+// its DuckDB type byte for byte (INTEGER, BIGINT, the unsigned ones, FLOAT, DOUBLE, DATE, TIMESTAMP[_TZ] in
+// microseconds, DECIMAL stored as INT32/INT64), every chunk stores them uncompressed, PLAIN or dictionary-encoded, and
+// the scan uses no option the native scan doesn't implement (virtual columns, file names, Hive partitions, union by
+// name, ...). Anything else stays on read_parquet. Pushed filters, dynamic ones included, are applied exactly with
+// DuckDB's own filter executor, and row groups whose statistics rule a filter out are skipped. Output order is
+// the archive's (batch indexes follow chunk and row-group order), as read_parquet's.
+
+#include "openzl_bridge.hpp"
+#include "openzl_columns.hpp"
+#include "openzl_file_system.hpp"
+
+#include "duckdb.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/execution/partition_info.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/table_filter_state.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/table/column_segment.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+
+namespace duckdb {
+
+namespace {
+
+constexpr const char *kNativeScanSetting = "openzl_native_scan";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Archive layouts, cached per (path, size, mtime): every chunk's bundle index and footer, parsed once.
+
+struct NativeChunk {
+	uint64_t offset = 0; // the chunk's frame in the archive
+	openzl_bridge::ChunkLayout layout;
+	uint64_t num_rows = 0;
+};
+
+struct NativeArchive {
+	string path;
+	string key; // path, size and mtime
+	vector<NativeChunk> chunks;
+};
+
+// A decompressed column frame (a single-leaf parquet file) and its column chunks, one per row group.
+struct NativeMini {
+	openzl_bridge::Bytes bytes;
+	std::vector<openzl_bridge::ColumnFileChunk> chunks;
+	uint64_t Size() const {
+		return bytes.capacity + chunks.size() * sizeof(openzl_bridge::ColumnFileChunk);
+	}
+};
+
+// With the cross-query cache on (openzl_cache_bytes), decompressed column frames are shared across scans: keyed by
+// archive key, chunk and frame; the cache's LRU keeps the recent ones alive.
+std::mutex &MiniCacheLock() {
+	static auto *lock = new std::mutex();
+	return *lock;
+}
+std::unordered_map<string, std::weak_ptr<const NativeMini>> &MiniCache() {
+	static auto *cache = new std::unordered_map<string, std::weak_ptr<const NativeMini>>();
+	return *cache;
+}
+
+std::mutex &ArchiveLayoutLock() {
+	static auto *lock = new std::mutex();
+	return *lock;
+}
+std::map<string, shared_ptr<const NativeArchive>> &ArchiveLayouts() {
+	// Never destroyed, like the file system's caches (see openzl_file_system.cpp).
+	static auto *cache = new std::map<string, shared_ptr<const NativeArchive>>();
+	return *cache;
+}
+
+// The archive's layout, or nullptr if it isn't a chunked archive of column bundles (or can't be read).
+shared_ptr<const NativeArchive> GetNativeArchive(ClientContext &context, const string &path) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	unique_ptr<FileHandle> handle;
+	try {
+		handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	} catch (std::exception &) {
+		return nullptr;
+	}
+	const uint64_t size = static_cast<uint64_t>(handle->GetFileSize());
+	const string key =
+	    path + "\n" + std::to_string(size) + "\n" + std::to_string(fs.GetLastModifiedTime(*handle).value);
+	{
+		std::lock_guard<std::mutex> guard(ArchiveLayoutLock());
+		auto it = ArchiveLayouts().find(key);
+		if (it != ArchiveLayouts().end()) {
+			return it->second;
+		}
+	}
+	auto read = [&](uint64_t offset, uint64_t length) {
+		string out(length, '\0');
+		if (length) {
+			handle->Read(&out[0], length, offset);
+		}
+		return out;
+	};
+	auto archive = make_shared_ptr<NativeArchive>();
+	archive->path = path;
+	archive->key = key;
+	try {
+		std::vector<openzl_bridge::ChunkRange> ranges;
+		if (!openzl_bridge::ReadContainerIndex(size, read, ranges, path)) {
+			return nullptr;
+		}
+		for (auto &range : ranges) {
+			if (range.length < 8 || !openzl_bridge::IsColumnBundle(read(range.offset, 8))) {
+				return nullptr;
+			}
+			auto index = openzl_bridge::ReadBundleIndex(
+			    range.length, [&](uint64_t off, uint64_t len) { return read(range.offset + off, len); }, path);
+			if (index.raw.empty()) {
+				return nullptr;
+			}
+			const string footer = openzl_bridge::ParquetFooter("PAR1" + index.raw.back().bytes);
+			NativeChunk chunk;
+			chunk.offset = range.offset;
+			if (footer.empty() || !openzl_bridge::DescribeBundleChunk(index, footer, chunk.layout)) {
+				return nullptr;
+			}
+			for (auto &group : chunk.layout.row_groups) {
+				chunk.num_rows += group.num_rows;
+			}
+			archive->chunks.push_back(std::move(chunk));
+		}
+	} catch (std::exception &) {
+		return nullptr;
+	}
+	std::lock_guard<std::mutex> guard(ArchiveLayoutLock());
+	auto &entry = ArchiveLayouts()[key];
+	entry = std::move(archive);
+	return entry;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Which columns the native scan decodes.
+
+// The byte width of `type` when the leaf's values are its values byte for byte; 0 if not.
+idx_t NativeWidth(const openzl_bridge::ParquetLeaf &leaf, const LogicalType &type) {
+	if (leaf.repetition == 2) {
+		return 0;
+	}
+	const auto pt = leaf.physical_type, ct = leaf.converted_type;
+	switch (type.id()) {
+	case LogicalTypeId::INTEGER:
+		return pt == 1 && (ct == -1 || ct == 17) ? 4 : 0; // INT_32
+	case LogicalTypeId::UINTEGER:
+		return pt == 1 && ct == 13 ? 4 : 0; // UINT_32
+	case LogicalTypeId::BIGINT:
+		return pt == 2 && (ct == -1 || ct == 18) ? 8 : 0; // INT_64
+	case LogicalTypeId::UBIGINT:
+		return pt == 2 && ct == 14 ? 8 : 0; // UINT_64
+	case LogicalTypeId::FLOAT:
+		return pt == 4 && ct == -1 ? 4 : 0;
+	case LogicalTypeId::DOUBLE:
+		return pt == 5 && ct == -1 ? 8 : 0;
+	case LogicalTypeId::DATE:
+		return pt == 1 && ct == 6 ? 4 : 0;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return pt == 2 && ct == 10 ? 8 : 0; // TIMESTAMP_MICROS
+	case LogicalTypeId::DECIMAL: {
+		if (ct != 5 || DecimalType::GetWidth(type) != leaf.precision || DecimalType::GetScale(type) != leaf.scale) {
+			return 0;
+		}
+		const auto internal = type.InternalType();
+		if (pt == 1 && internal == PhysicalType::INT32) {
+			return 4;
+		}
+		if (pt == 2 && internal == PhysicalType::INT64) {
+			return 8;
+		}
+		return 0;
+	}
+	default:
+		return 0;
+	}
+}
+
+// Whether the native decoder reads this column chunk (uncompressed, PLAIN or dictionary-encoded values).
+bool NativeChunkSupported(const openzl_bridge::ColumnChunkLayout &chunk) {
+	if (chunk.codec != 0) {
+		return false;
+	}
+	for (auto e : chunk.encodings) {
+		// PLAIN, PLAIN_DICTIONARY, RLE (levels), BIT_PACKED (levels, deprecated), RLE_DICTIONARY
+		if (e != 0 && e != 2 && e != 3 && e != 4 && e != 8) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Row-group statistics as DuckDB statistics, for pruning; nullptr if they can't be used. Floating-point columns
+// aren't pruned on min/max (a NaN, which sorts above every number in DuckDB, isn't in parquet's min/max), nor
+// unsigned ones.
+unique_ptr<BaseStatistics> NativeStats(const openzl_bridge::ColumnChunkStats &stats, const LogicalType &type,
+                                       idx_t width, uint64_t rows) {
+	auto result = make_uniq<BaseStatistics>(NumericStats::CreateUnknown(type));
+	bool useful = false;
+	const auto id = type.id();
+	if (stats.has_min_max && stats.min.size() == width && stats.max.size() == width && id != LogicalTypeId::FLOAT &&
+	    id != LogicalTypeId::DOUBLE && id != LogicalTypeId::UINTEGER && id != LogicalTypeId::UBIGINT) {
+		auto value = [&](const string &bytes) -> Value {
+			int64_t v;
+			if (width == 4) {
+				int32_t v32;
+				memcpy(&v32, bytes.data(), 4);
+				v = v32;
+			} else {
+				memcpy(&v, bytes.data(), 8);
+			}
+			switch (id) {
+			case LogicalTypeId::INTEGER:
+				return Value::INTEGER(static_cast<int32_t>(v));
+			case LogicalTypeId::BIGINT:
+				return Value::BIGINT(v);
+			case LogicalTypeId::DATE:
+				return Value::DATE(date_t(static_cast<int32_t>(v)));
+			case LogicalTypeId::TIMESTAMP:
+				return Value::TIMESTAMP(timestamp_t(v));
+			case LogicalTypeId::TIMESTAMP_TZ:
+				return Value::TIMESTAMPTZ(timestamp_tz_t(v));
+			case LogicalTypeId::DECIMAL:
+				if (width == 4) {
+					return Value::DECIMAL(static_cast<int32_t>(v), DecimalType::GetWidth(type),
+					                      DecimalType::GetScale(type));
+				}
+				return Value::DECIMAL(v, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+			default:
+				return Value(type);
+			}
+		};
+		auto min = value(stats.min), max = value(stats.max);
+		if (!min.IsNull() && !max.IsNull()) {
+			NumericStats::SetMin(*result, min);
+			NumericStats::SetMax(*result, max);
+			useful = true;
+		}
+	}
+	if (stats.has_null_count) {
+		if (stats.null_count == 0) {
+			result->Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+		} else if (static_cast<uint64_t>(stats.null_count) >= rows) {
+			result->Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+		}
+		useful = true;
+	}
+	if (!useful) {
+		return nullptr;
+	}
+	return result;
+}
+
+// The leaf of `chunk` that the native scan reads as column `name` of `type` (`width` bytes, `optional` repetition),
+// or DConstants::INVALID_INDEX if there is none it can read.
+idx_t NativeColumnLeaf(const NativeChunk &chunk, const string &name, const LogicalType &type, idx_t width,
+                       bool optional) {
+	auto &layout = chunk.layout;
+	for (idx_t l = 0; l < layout.leaves.size(); l++) {
+		auto &leaf = layout.leaves[l];
+		if (leaf.name.empty() || leaf.name != name) {
+			continue;
+		}
+		if (NativeWidth(leaf, type) != width || (leaf.repetition == 1) != optional) {
+			return DConstants::INVALID_INDEX;
+		}
+		for (auto &group : layout.row_groups) {
+			if (!NativeChunkSupported(group.columns[l])) {
+				return DConstants::INVALID_INDEX;
+			}
+		}
+		return l;
+	}
+	return DConstants::INVALID_INDEX;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bind data: the chunks the replaced scan read (in its order), and per scan column its leaf in each.
+
+struct NativeFile {
+	shared_ptr<const NativeArchive> archive;
+	idx_t chunk = 0;
+	vector<idx_t> leaf_of_column; // per scan column (bind column index): its leaf, or DConstants::INVALID_INDEX
+};
+
+struct NativeScanBindData : public TableFunctionData {
+	vector<NativeFile> files;
+	vector<string> names; // per scan column
+	vector<LogicalType> types;
+	vector<idx_t> widths; // per scan column: byte width (0: not read natively)
+	vector<bool> optional;
+	uint64_t total_rows = 0;
+
+	unique_ptr<FunctionData> Copy() const override {
+		auto result = make_uniq<NativeScanBindData>();
+		result->files = files;
+		result->names = names;
+		result->types = types;
+		result->widths = widths;
+		result->optional = optional;
+		result->total_rows = total_rows;
+		return std::move(result);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		return this == &other_p;
+	}
+};
+
+// A unit of work: consecutive row groups of one chunk that no needed column's frame crosses, so each frame is
+// decompressed by one unit only.
+struct NativeUnit {
+	idx_t file;
+	idx_t rg_begin, rg_end;
+};
+
+struct NativeScanGlobal : public GlobalTableFunctionState {
+	vector<NativeUnit> units;
+	std::atomic<idx_t> next {0};
+	vector<column_t> column_ids;
+	vector<idx_t> projection_ids; // output columns as indexes into column_ids (all of them if empty)
+	optional_ptr<TableFilterSet> filters;
+	vector<NativeFile> files;                         // the bind data's, re-checked against the archives
+	std::map<string, unique_ptr<FileHandle>> handles; // per archive path, opened for parallel access
+	idx_t MaxThreads() const override {
+		return MaxValue<idx_t>(1, units.size());
+	}
+};
+
+struct DecodedColumn {
+	unique_ptr<data_t[]> values;
+	idx_t capacity = 0; // rows
+	std::vector<uint8_t> valid;
+};
+
+struct NativeScanLocal : public LocalTableFunctionState {
+	idx_t unit = DConstants::INVALID_INDEX; // current unit (its index is the batch index)
+	idx_t rg = 0;                           // current (or next) row group of the unit
+	bool rg_loaded = false;
+	uint64_t rg_rows = 0, offset = 0;
+	// The unit's decompressed column files, by mini index.
+	std::map<uint64_t, std::shared_ptr<const NativeMini>> minis;
+	// Column files no longer used (by this scan or the cache), their buffers reused for the next ones.
+	vector<std::shared_ptr<NativeMini>> spare;
+	// Drops the column files `keep` doesn't list (all of them when it's null): to `spare` unless something else (the
+	// cache) still holds them. Row groups are decoded whole, and a column's frames cover consecutive row groups, so
+	// a file the next row group doesn't use is done with.
+	void ReleaseMinis(const std::vector<uint64_t> *keep = nullptr) {
+		for (auto it = minis.begin(); it != minis.end();) {
+			if (keep && std::find(keep->begin(), keep->end(), it->first) != keep->end()) {
+				++it;
+				continue;
+			}
+			if (it->second.use_count() == 1 && spare.size() < spare_limit) {
+				spare.push_back(std::const_pointer_cast<NativeMini>(std::move(it->second)));
+			}
+			it = minis.erase(it);
+		}
+	}
+	idx_t spare_limit = 0;
+	std::vector<uint64_t> wanted;  // scratch: the column files of the row group being loaded
+	vector<DecodedColumn> columns; // per column_ids entry
+	vector<std::pair<idx_t, unique_ptr<TableFilterState>>> filter_states;
+	string frame;
+};
+
+// Statistics rule out the row group for some filter.
+bool RowGroupExcluded(ClientContext &context, const NativeScanBindData &bind, const NativeScanGlobal &global,
+                      const NativeFile &file, idx_t rg) {
+	if (!global.filters || !global.filters->HasFilters()) {
+		return false;
+	}
+	auto &group = file.archive->chunks[file.chunk].layout.row_groups[rg];
+	for (auto &entry : *global.filters) {
+		const idx_t p = entry.GetIndex().GetIndex();
+		const column_t col = global.column_ids[p];
+		const idx_t leaf = file.leaf_of_column[col];
+		auto stats = NativeStats(group.columns[leaf].stats, bind.types[col], bind.widths[col], group.num_rows);
+		if (!stats) {
+			continue;
+		}
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "openzl native scan");
+		const auto result = filter.CheckStatistics(context, *stats);
+		if (result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+		    result == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<NativeScanBindData>();
+	auto result = make_uniq<NativeScanGlobal>();
+	result->column_ids = input.column_ids;
+	result->projection_ids = input.projection_ids;
+	result->filters = input.filters;
+	if (result->filters && result->filters->HasMultiColumnFilters()) {
+		throw InternalException("openzl native scan: multi-column filters");
+	}
+	for (auto col : result->column_ids) {
+		if (col >= bind.widths.size() || !bind.widths[col]) {
+			throw InternalException("openzl native scan: column %llu is not read natively", (unsigned long long)col);
+		}
+	}
+	// The plan may be older than the archives (a prepared statement): an archive rewritten since is re-read, and
+	// the scan goes on only if it still has the columns the plan reads, in a form the native scan reads.
+	result->files = bind.files;
+	std::map<string, shared_ptr<const NativeArchive>> current;
+	for (auto &file : result->files) {
+		auto &path = file.archive->path;
+		auto it = current.find(path);
+		if (it == current.end()) {
+			it = current.emplace(path, GetNativeArchive(context, path)).first;
+		}
+		auto &archive = it->second;
+		if (archive && archive->key == file.archive->key) {
+			continue;
+		}
+		if (!archive || file.chunk >= archive->chunks.size()) {
+			throw IOException("openzl native scan: %s changed since the query was planned; run it again", path);
+		}
+		for (auto col : result->column_ids) {
+			const idx_t leaf = NativeColumnLeaf(archive->chunks[file.chunk], bind.names[col], bind.types[col],
+			                                    bind.widths[col], bind.optional[col]);
+			if (leaf == DConstants::INVALID_INDEX) {
+				throw IOException("openzl native scan: %s changed since the query was planned; run it again", path);
+			}
+			file.leaf_of_column[col] = leaf;
+		}
+		file.archive = archive;
+	}
+	auto &fs = FileSystem::GetFileSystem(context);
+	for (idx_t f = 0; f < result->files.size(); f++) {
+		auto &file = result->files[f];
+		auto &path = file.archive->path;
+		if (!result->handles.count(path)) {
+			result->handles[path] =
+			    fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
+		}
+		auto &groups = file.archive->chunks[file.chunk].layout.row_groups;
+		idx_t begin = 0;
+		for (idx_t rg = 1; rg <= groups.size(); rg++) {
+			bool boundary = rg == groups.size();
+			if (!boundary) {
+				// A unit ends where every needed column starts a new frame.
+				boundary = true;
+				for (auto col : result->column_ids) {
+					const idx_t leaf = file.leaf_of_column[col];
+					if (groups[rg].columns[leaf].mini == groups[rg - 1].columns[leaf].mini) {
+						boundary = false;
+						break;
+					}
+				}
+			}
+			if (boundary) {
+				result->units.push_back({f, begin, rg});
+				begin = rg;
+			}
+		}
+	}
+	return std::move(result);
+}
+
+unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
+                                                        GlobalTableFunctionState *global_p) {
+	auto &global = global_p->Cast<NativeScanGlobal>();
+	auto result = make_uniq<NativeScanLocal>();
+	result->columns.resize(global.column_ids.size());
+	result->spare_limit = global.column_ids.size() + 2;
+	if (global.filters) {
+		for (auto &entry : *global.filters) {
+			result->filter_states.emplace_back(entry.GetIndex().GetIndex(),
+			                                   TableFilterState::Initialize(context.client, entry.Filter()));
+		}
+	}
+	return std::move(result);
+}
+
+std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, NativeScanLocal &local,
+                                                 const NativeFile &file, uint64_t mini_index) {
+	auto &chunk = file.archive->chunks[file.chunk];
+	auto &frame = chunk.layout.minis[mini_index];
+	local.frame.resize(frame.frame_length);
+	if (frame.frame_length) {
+		global.handles.at(file.archive->path)
+		    ->Read(&local.frame[0], frame.frame_length, chunk.offset + frame.frame_offset);
+	}
+	std::shared_ptr<NativeMini> mini;
+	if (!local.spare.empty()) {
+		mini = std::move(local.spare.back());
+		local.spare.pop_back();
+	} else {
+		mini = std::make_shared<NativeMini>();
+	}
+	try {
+		openzl_bridge::DecompressFrameInto(local.frame, mini->bytes, file.archive->path);
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("openzl native scan: %s", e.what());
+	}
+	OpenzlCountDecompressedFrame();
+	if (mini->bytes.size != frame.mini_size ||
+	    !openzl_bridge::ParseColumnFile(reinterpret_cast<const char *>(mini->bytes.data.get()), mini->bytes.size,
+	                                    mini->chunks)) {
+		throw IOException("openzl native scan: %s: unreadable column frame", file.archive->path);
+	}
+	return mini;
+}
+
+// Decompresses (or finds in the cross-query cache) the column files the row group needs that the unit hasn't yet.
+void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFile &file, idx_t rg) {
+	auto &chunk = file.archive->chunks[file.chunk];
+	const bool cache = OpenzlCacheEnabled();
+	local.wanted.clear();
+	for (auto col : global.column_ids) {
+		local.wanted.push_back(chunk.layout.row_groups[rg].columns[file.leaf_of_column[col]].mini);
+	}
+	local.ReleaseMinis(&local.wanted);
+	for (auto col : global.column_ids) {
+		auto &layout = chunk.layout.row_groups[rg].columns[file.leaf_of_column[col]];
+		if (local.minis.count(layout.mini)) {
+			continue;
+		}
+		std::shared_ptr<const NativeMini> mini;
+		string key;
+		if (cache) {
+			key = file.archive->key + "\n" + std::to_string(file.chunk) + "\n" + std::to_string(layout.mini);
+			std::lock_guard<std::mutex> guard(MiniCacheLock());
+			auto it = MiniCache().find(key);
+			if (it != MiniCache().end()) {
+				mini = it->second.lock();
+			}
+		}
+		if (!mini) {
+			mini = DecompressMini(global, local, file, layout.mini);
+			if (cache) {
+				std::lock_guard<std::mutex> guard(MiniCacheLock());
+				auto &cached = MiniCache();
+				if (cached.size() >= 4096) {
+					for (auto it = cached.begin(); it != cached.end();) {
+						it = it->second.expired() ? cached.erase(it) : std::next(it);
+					}
+				}
+				cached[key] = mini;
+			}
+		}
+		if (cache) {
+			OpenzlCacheTouch(mini, mini->Size());
+		}
+		local.minis.emplace(layout.mini, std::move(mini));
+	}
+}
+
+// Decodes every needed column of the row group.
+void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, NativeScanLocal &local,
+                    const NativeFile &file, idx_t rg) {
+	LoadMinis(global, local, file, rg);
+	auto &group = file.archive->chunks[file.chunk].layout.row_groups[rg];
+	for (idx_t p = 0; p < global.column_ids.size(); p++) {
+		const column_t col = global.column_ids[p];
+		auto &layout = group.columns[file.leaf_of_column[col]];
+		auto &mini = *local.minis.at(layout.mini);
+		if (layout.mini_row_group >= mini.chunks.size() ||
+		    mini.chunks[layout.mini_row_group].num_rows != group.num_rows) {
+			throw IOException("openzl native scan: %s: column frame doesn't match its row groups", file.archive->path);
+		}
+		auto &cf = mini.chunks[layout.mini_row_group];
+		auto &out = local.columns[p];
+		const idx_t width = bind.widths[col];
+		if (out.capacity < group.num_rows) {
+			out.values = unique_ptr<data_t[]>(new data_t[group.num_rows * width]);
+			out.capacity = group.num_rows;
+		}
+		string error;
+		if (!openzl_bridge::DecodeFixedWidthChunk(reinterpret_cast<const char *>(mini.bytes.data.get()) + cf.offset,
+		                                          cf.size, group.num_rows, width, bind.optional[col],
+		                                          reinterpret_cast<char *>(out.values.get()), out.valid, error)) {
+			throw IOException("openzl native scan: %s: %s", file.archive->path, error);
+		}
+	}
+}
+
+// Loads the next row group with rows to read, from local.rg on (claiming units as needed); false when the scan is
+// done.
+bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, NativeScanGlobal &global,
+                  NativeScanLocal &local) {
+	while (true) {
+		if (local.unit != DConstants::INVALID_INDEX && local.unit < global.units.size()) {
+			auto &unit = global.units[local.unit];
+			auto &file = global.files[unit.file];
+			while (local.rg < unit.rg_end) {
+				const idx_t rg = local.rg;
+				if (RowGroupExcluded(context, bind, global, file, rg)) {
+					local.rg++;
+					continue;
+				}
+				DecodeRowGroup(bind, global, local, file, rg);
+				local.rg_rows = file.archive->chunks[file.chunk].layout.row_groups[rg].num_rows;
+				local.offset = 0;
+				local.rg_loaded = true;
+				return true;
+			}
+		}
+		local.ReleaseMinis();
+		local.unit = global.next.fetch_add(1);
+		if (local.unit >= global.units.size()) {
+			local.unit = global.units.size(); // past the end: the batch index of the empty tail
+			return false;
+		}
+		local.rg = global.units[local.unit].rg_begin;
+	}
+}
+
+template <class T>
+void Gather(data_ptr_t dst, const_data_ptr_t src, const SelectionVector &sel, idx_t count) {
+	auto d = reinterpret_cast<T *>(dst);
+	auto s = reinterpret_cast<const T *>(src);
+	for (idx_t i = 0; i < count; i++) {
+		d[i] = s[sel.get_index(i)];
+	}
+}
+
+void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &bind = data.bind_data->Cast<NativeScanBindData>();
+	auto &global = data.global_state->Cast<NativeScanGlobal>();
+	auto &local = data.local_state->Cast<NativeScanLocal>();
+	const idx_t n_out = global.projection_ids.empty() ? global.column_ids.size() : global.projection_ids.size();
+	while (true) {
+		if (!local.rg_loaded || local.offset >= local.rg_rows) {
+			if (local.rg_loaded) {
+				local.rg++;
+				local.rg_loaded = false;
+			}
+			if (!NextRowGroup(context, bind, global, local)) {
+				output.SetCardinality(0);
+				return;
+			}
+		}
+		const idx_t n = MinValue<idx_t>(STANDARD_VECTOR_SIZE, local.rg_rows - local.offset);
+		const idx_t start = local.offset;
+		local.offset += n;
+		// Filters, evaluated on the decoded values in place.
+		SelectionVector sel;
+		sel.Initialize(nullptr);
+		idx_t approved = n;
+		vector<unique_ptr<Vector>> views(global.column_ids.size());
+		auto view = [&](idx_t p) -> Vector & {
+			if (!views[p]) {
+				const column_t col = global.column_ids[p];
+				auto &decoded = local.columns[p];
+				views[p] = make_uniq<Vector>(bind.types[col], decoded.values.get() + start * bind.widths[col], n);
+				if (!decoded.valid.empty()) {
+					auto &validity = FlatVector::ValidityMutable(*views[p]);
+					for (idx_t r = 0; r < n; r++) {
+						if (!decoded.valid[start + r]) {
+							validity.SetInvalid(r);
+						}
+					}
+				}
+			}
+			return *views[p];
+		};
+		for (auto &fs : local.filter_states) {
+			if (approved == 0) {
+				break;
+			}
+			ColumnSegment::FilterSelection(sel, view(fs.first), *fs.second, n, approved);
+		}
+		if (approved == 0) {
+			continue;
+		}
+		for (idx_t o = 0; o < n_out; o++) {
+			const idx_t p = global.projection_ids.empty() ? o : global.projection_ids[o];
+			const column_t col = global.column_ids[p];
+			const idx_t width = bind.widths[col];
+			auto &decoded = local.columns[p];
+			auto &vec = output.data[o];
+			auto dst = FlatVector::GetDataMutable(vec);
+			const_data_ptr_t src = decoded.values.get() + start * width;
+			if (approved == n) {
+				memcpy(dst, src, n * width);
+				if (!decoded.valid.empty()) {
+					auto &validity = FlatVector::ValidityMutable(vec);
+					for (idx_t r = 0; r < n; r++) {
+						if (!decoded.valid[start + r]) {
+							validity.SetInvalid(r);
+						}
+					}
+				}
+			} else {
+				if (width == 4) {
+					Gather<uint32_t>(dst, src, sel, approved);
+				} else {
+					Gather<uint64_t>(dst, src, sel, approved);
+				}
+				if (!decoded.valid.empty()) {
+					auto &validity = FlatVector::ValidityMutable(vec);
+					for (idx_t r = 0; r < approved; r++) {
+						if (!decoded.valid[start + sel.get_index(r)]) {
+							validity.SetInvalid(r);
+						}
+					}
+				}
+			}
+		}
+		output.SetCardinality(approved);
+		return;
+	}
+}
+
+OperatorPartitionData NativeScanPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {
+	if (input.partition_info.RequiresPartitionColumns()) {
+		throw InternalException("openzl native scan: partition columns");
+	}
+	auto &local = input.local_state->Cast<NativeScanLocal>();
+	return OperatorPartitionData(local.unit == DConstants::INVALID_INDEX ? 0 : local.unit);
+}
+
+unique_ptr<NodeStatistics> NativeScanCardinality(ClientContext &context, const FunctionData *bind_p) {
+	auto &bind = bind_p->Cast<NativeScanBindData>();
+	return make_uniq<NodeStatistics>(bind.total_rows, bind.total_rows);
+}
+
+const TableFunction &NativeScanFunctionDefinition() {
+	static auto *fn = []() {
+		auto f = new TableFunction("openzl_native_scan", {}, NativeScanFunction, nullptr, NativeScanInitGlobal,
+		                           NativeScanInitLocal);
+		f->projection_pushdown = true;
+		f->filter_pushdown = true;
+		f->filter_prune = true;
+		f->get_partition_data = NativeScanPartitionData;
+		f->cardinality = NativeScanCardinality;
+		return f;
+	}();
+	return *fn;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The optimizer rule.
+
+// "openzl://<archive>#chunk=<n>" -> archive and chunk number.
+bool SplitChunkPath(const string &path, string &archive, idx_t &chunk) {
+	const string scheme = "openzl://";
+	if (!StringUtil::StartsWith(path, scheme)) {
+		return false;
+	}
+	const auto hash = path.rfind("#chunk=");
+	if (hash == string::npos || hash + 7 >= path.size()) {
+		return false;
+	}
+	chunk = 0;
+	for (idx_t i = hash + 7; i < path.size(); i++) {
+		if (!StringUtil::CharacterIsDigit(path[i])) {
+			return false;
+		}
+		chunk = chunk * 10 + static_cast<idx_t>(path[i] - '0');
+	}
+	archive = path.substr(scheme.size(), hash - scheme.size());
+	return true;
+}
+
+// The native bind data for `get`, or nullptr when the scan must stay on read_parquet.
+unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet &get) {
+	const string name = get.function.GetName().GetIdentifierName();
+	if (name != "read_parquet" && name != "parquet_scan") {
+		return nullptr;
+	}
+	auto multi = dynamic_cast<MultiFileBindData *>(get.bind_data.get());
+	if (!multi || !multi->file_list) {
+		return nullptr;
+	}
+	auto &options = multi->file_options;
+	if (options.filename || options.hive_partitioning || options.union_by_name || options.file_row_number ||
+	    !options.schema.empty() || !options.bound_schema.empty() || !multi->table_columns.empty()) {
+		return nullptr;
+	}
+	if (get.table_filters.HasMultiColumnFilters() || get.row_group_order_options ||
+	    !get.scan_partition_indices.empty() || get.ordinality_idx.IsValid() ||
+	    get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+		return nullptr;
+	}
+	auto &column_ids = get.GetColumnIds();
+	if (column_ids.empty()) {
+		return nullptr;
+	}
+	for (auto &id : column_ids) {
+		if (id.IsVirtualColumn() || id.HasChildren() || id.GetPrimaryIndex() >= multi->names.size() ||
+		    multi->IsGeneratedColumn(id.GetPrimaryIndex())) {
+			return nullptr;
+		}
+	}
+	auto result = make_uniq<NativeScanBindData>();
+	result->types = multi->types;
+	for (auto &name : multi->names) {
+		result->names.push_back(name.GetIdentifierName());
+	}
+	if (result->types.size() != multi->names.size() || result->types.size() != get.returned_types.size()) {
+		return nullptr;
+	}
+	for (idx_t c = 0; c < result->types.size(); c++) {
+		if (result->types[c] != get.returned_types[c]) {
+			return nullptr;
+		}
+	}
+	result->widths.assign(result->types.size(), 0);
+	result->optional.assign(result->types.size(), true);
+	vector<bool> seen_optional(result->types.size(), false);
+	std::map<string, shared_ptr<const NativeArchive>> archives;
+	for (auto &file : multi->file_list->Files()) {
+		string archive_path;
+		idx_t chunk;
+		if (!SplitChunkPath(file.path, archive_path, chunk) || FileSystem::IsRemoteFile(archive_path)) {
+			return nullptr;
+		}
+		auto &archive = archives[archive_path];
+		if (!archive) {
+			archive = GetNativeArchive(context, archive_path);
+			if (!archive) {
+				return nullptr;
+			}
+		}
+		if (chunk >= archive->chunks.size()) {
+			return nullptr;
+		}
+		auto &layout = archive->chunks[chunk].layout;
+		NativeFile native;
+		native.archive = archive;
+		native.chunk = chunk;
+		native.leaf_of_column.assign(result->types.size(), DConstants::INVALID_INDEX);
+		for (auto &id : column_ids) {
+			const idx_t col = id.GetPrimaryIndex();
+			const string col_name = multi->names[col].GetIdentifierName();
+			idx_t leaf = DConstants::INVALID_INDEX;
+			for (idx_t l = 0; l < layout.leaves.size(); l++) {
+				if (!layout.leaves[l].name.empty() && layout.leaves[l].name == col_name) {
+					leaf = l;
+					break;
+				}
+			}
+			if (leaf == DConstants::INVALID_INDEX) {
+				return nullptr;
+			}
+			const idx_t width = NativeWidth(layout.leaves[leaf], result->types[col]);
+			if (!width || (result->widths[col] && result->widths[col] != width)) {
+				return nullptr;
+			}
+			// Repetition must agree across files: it decides whether pages carry definition levels.
+			const bool is_optional = layout.leaves[leaf].repetition == 1;
+			if (seen_optional[col] && result->optional[col] != is_optional) {
+				return nullptr;
+			}
+			seen_optional[col] = true;
+			result->optional[col] = is_optional;
+			result->widths[col] = width;
+			for (auto &group : layout.row_groups) {
+				if (!NativeChunkSupported(group.columns[leaf])) {
+					return nullptr;
+				}
+			}
+			native.leaf_of_column[col] = leaf;
+		}
+		result->total_rows += archive->chunks[chunk].num_rows;
+		result->files.push_back(std::move(native));
+	}
+	if (result->files.empty()) {
+		return nullptr;
+	}
+	return result;
+}
+
+void NativeScanRewrite(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		NativeScanRewrite(context, child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &get = op->Cast<LogicalGet>();
+	auto bind = TryNativeBind(context, get);
+	if (!bind) {
+		return;
+	}
+	get.function = BoundTableFunction(NativeScanFunctionDefinition());
+	get.bind_data = std::move(bind);
+	get.virtual_columns.clear();
+}
+
+void OpenzlNativeScanOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	Value enabled;
+	if (input.context.TryGetCurrentSetting(kNativeScanSetting, enabled) && !enabled.IsNull() &&
+	    !enabled.GetValue<bool>()) {
+		return;
+	}
+	NativeScanRewrite(input.context, plan);
+}
+
+} // namespace
+
+void RegisterOpenzlNativeScan(DBConfig &config) {
+	config.AddExtensionOption(kNativeScanSetting,
+	                          "Read fixed-width numeric columns of local chunked archives with the native scan instead "
+	                          "of read_parquet (read_openzl and read_parquet('openzl://...')); scans it doesn't cover "
+	                          "stay on read_parquet.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	OptimizerExtension extension;
+	extension.optimize_function = OpenzlNativeScanOptimize;
+	OptimizerExtension::Register(config, extension);
+}
+
+} // namespace duckdb

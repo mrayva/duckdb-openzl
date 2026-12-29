@@ -116,6 +116,12 @@ public:
 
 // Process-wide count of chunk decompressions (reads served by a stored footer or the cache don't count).
 uint64_t OpenzlDecompressedChunks();
+// Counts a frame decompressed outside the file system (the native scan's column frames).
+void OpenzlCountDecompressedFrame();
+// The cross-query cache's LRU for objects other than chunks (the native scan's decompressed column frames): keeps
+// `object` alive as most recently used, accounted at `bytes`. No-op when the cache is off.
+void OpenzlCacheTouch(const std::shared_ptr<const void> &object, uint64_t bytes);
+bool OpenzlCacheEnabled();
 // Cross-query cache of decompressed chunks, most recently used kept, up to `bytes` (0 = off, the default).
 void OpenzlSetCacheBytes(uint64_t bytes);
 

@@ -109,8 +109,9 @@ struct ChunkLru {
 	std::mutex lock;
 	uint64_t budget = 0;
 	uint64_t bytes = 0;
-	// front = most recent; each with the bytes it was last accounted at
-	std::list<std::pair<std::shared_ptr<OpenzlChunkData>, uint64_t>> order;
+	// front = most recent; each with the bytes it was last accounted at. Chunks of the file system and the native
+	// scan's decompressed column frames share the budget.
+	std::list<std::pair<std::shared_ptr<const void>, uint64_t>> order;
 };
 ChunkLru &Lru() {
 	// Never destroyed: its chunks hold source file handles (see ArchiveCache).
@@ -123,18 +124,13 @@ void LruTrim(ChunkLru &lru) {
 		lru.order.pop_back();
 	}
 }
-void LruTouch(const std::shared_ptr<OpenzlChunkData> &chunk) {
-	auto &lru = Lru();
-	std::lock_guard<std::mutex> guard(lru.lock);
-	if (lru.budget == 0) {
-		return;
-	}
-	const uint64_t bytes = chunk->CachedBytes();
-	if (bytes == 0) {
+// With lru.lock held.
+void LruTouchLocked(ChunkLru &lru, const std::shared_ptr<const void> &object, uint64_t bytes) {
+	if (lru.budget == 0 || bytes == 0) {
 		return;
 	}
 	for (auto it = lru.order.begin(); it != lru.order.end(); ++it) {
-		if (it->first.get() == chunk.get()) {
+		if (it->first.get() == object.get()) {
 			lru.bytes = lru.bytes - it->second + bytes;
 			it->second = bytes;
 			lru.order.splice(lru.order.begin(), lru.order, it);
@@ -142,9 +138,17 @@ void LruTouch(const std::shared_ptr<OpenzlChunkData> &chunk) {
 			return;
 		}
 	}
-	lru.order.emplace_front(chunk, bytes);
+	lru.order.emplace_front(object, bytes);
 	lru.bytes += bytes;
 	LruTrim(lru);
+}
+void LruTouch(const std::shared_ptr<OpenzlChunkData> &chunk) {
+	auto &lru = Lru();
+	std::lock_guard<std::mutex> guard(lru.lock);
+	if (lru.budget == 0) {
+		return;
+	}
+	LruTouchLocked(lru, chunk, chunk->CachedBytes());
 }
 
 // One shared OpenzlChunkData per archive chunk, while any handle (or the LRU) holds it. Keyed by the
@@ -307,6 +311,20 @@ unique_ptr<FileHandle> OpenSource(FileSystem &parent, const string &archive, opt
 
 uint64_t OpenzlDecompressedChunks() {
 	return g_decompressed_chunks.load();
+}
+void OpenzlCountDecompressedFrame() {
+	g_decompressed_chunks++;
+}
+
+void OpenzlCacheTouch(const std::shared_ptr<const void> &object, uint64_t bytes) {
+	auto &lru = Lru();
+	std::lock_guard<std::mutex> guard(lru.lock);
+	LruTouchLocked(lru, object, bytes);
+}
+bool OpenzlCacheEnabled() {
+	auto &lru = Lru();
+	std::lock_guard<std::mutex> guard(lru.lock);
+	return lru.budget > 0;
 }
 
 void OpenzlSetCacheBytes(uint64_t bytes) {
