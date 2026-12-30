@@ -8,8 +8,8 @@ This repository is based on https://github.com/duckdb/extension-template.
 
 > **Download:** prebuilt extensions for DuckDB v2.0.1 (linux_amd64, linux_arm64, osx_arm64, windows_amd64_mingw) are
 > attached to each [release](https://github.com/mrayva/duckdb-openzl/releases); the latest is
-> [v0.2.1](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.2.1). Start DuckDB with `-unsigned`, then
-> `LOAD '/path/to/openzl.v0.2.1-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
+> [v0.2.2](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.2.2). Start DuckDB with `-unsigned`, then
+> `LOAD '/path/to/openzl.v0.2.2-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
 
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
 > `main` stays on DuckDB 1.5.x (`v1.5.6`) and is maintenance-only: bug fixes and 1.5.x patch bumps, no new features.
@@ -905,6 +905,23 @@ The all-columns hash is the prices-as-plain-values layout again. The native scan
 against `read_parquet`'s 6.5s with 8 threads, whose read-ahead threads put it ahead on wall time until DuckDB has all the
 cores (24 threads: native 0.41s, `read_parquet` 0.47s).
 
+**count / min / max from statistics** (after v0.2.2; with `openzl_native_scan`). An ungrouped aggregate of only
+`count(*)`, `count(column)`, `min` and `max` over a local archive, with no `WHERE`, is answered from the row-group
+statistics in the chunk footers: nothing is decompressed, and the plan is a one-row constant. DuckDB does this itself
+for a single parquet file, but a chunked archive reads as one parquet file per chunk, and DuckDB 2.0 doesn't use column
+statistics for a multi-file scan. The columns must be ones the native scan reads; `min` / `max` also need statistics the
+writer marked exact in every row group that has a value (DuckDB's writer does), and aren't taken from FLOAT / DOUBLE
+columns (parquet's min / max leave NaN out, which DuckDB orders above every number) or unsigned ones. Anything else
+scans as before. NBBO day, 8 threads, frames not cached:
+
+| Query | before | now | zstd parquet |
+|---|---|---|---|
+| `count(Bid_Price), count(FINRA_ADF_Timestamp)` | 0.013s | **0.001s** | 0.014s |
+| `min(Bid_Price), max(Bid_Price)` | 0.016s | **0.001s** | 0.005s |
+| `min(Symbol), max(Symbol)` | 0.024s | **0.001s** | 0.005s |
+| `min(Participant_Timestamp), max(Sequence_Number)` | 0.059s | **0.001s** | 0.005s |
+| `min(Bid_Price), max(Offer_Price), count(*), min(Time), max(Time)` | 0.125s | **0.001s** | 0.005s |
+
 **Faster writes.** COPY ... (FORMAT OPENZL) compresses finished chunks on background threads while the next chunk is
 staged: `openzl_compress_threads` / `COMPRESS_THREADS` (0 = automatic, up to 4; each in flight holds ~4x the chunk size).
 The NBBO day above wrote in 8.8s instead of 30.3s. `PARTITION_BY` and `FILE_SIZE_BYTES` work as with parquet
@@ -944,7 +961,8 @@ builds: older builds reject newer archives with an error (a misleading "Corrupt 
 
 v0.1.0 and v0.2.0 read each other's archives at every container version (checked with the v0.1.0 release binary,
 including dictionary and multi-frame columns), and so do v0.2.0 and v0.2.1 (checked with both release binaries,
-including string-dictionary columns and 19-chunk archives). From after v0.2.0 on, an archive from a newer build -- a newer container
+including string-dictionary columns and 19-chunk archives), and so do v0.2.1 and v0.2.2 (checked with both release
+binaries on DuckDB v2.0.1, single-chunk and 13-chunk archives). From after v0.2.0 on, an archive from a newer build -- a newer container
 or column-bundle layout, or an OpenZL format version newer than the linked OpenZL reads -- fails with "... was written
 by a newer version of the openzl extension (container version 4; this build reads container versions 1-3). Upgrade the
 extension to read it." instead of a corruption error (`test/sql/openzl_newer_version.test`).
@@ -981,10 +999,9 @@ threads, about 2.3s vs 2.2s with 12); scanning a single plain numeric column is 
 too (archive 14% larger: 353.2MB); full scans match; remote reads
 match or beat parquet's at 20ms per request except full scans (about 1.05x) and a symbol-range lookup (0.15s vs 0.12s; see
 Remote reads); and no engine
-besides DuckDB-with-this-extension reads `.zl`. Also, an ungrouped `min`/`max` over a chunked archive scans the column,
-where DuckDB answers it from statistics for a single parquet file: a chunked archive reads as one parquet file per chunk,
-and DuckDB 2.0 uses only row counts, not column statistics, for a multi-file scan (plain parquet split into files scans
-the same way). A single-chunk archive gets the shortcut.
+besides DuckDB-with-this-extension reads `.zl`. An ungrouped `min`/`max` over a local chunked archive is answered from
+its statistics (see count / min / max from statistics); over a remote one it scans the column, as DuckDB 2.0 uses only
+row counts, not column statistics, for a multi-file scan (plain parquet split into files scans the same way).
 
 ## Storing a DuckLake as OpenZL archives
 

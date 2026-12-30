@@ -24,7 +24,14 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -268,6 +275,41 @@ unique_ptr<BaseStatistics> NativeStringStats(const openzl_bridge::ColumnChunkSta
 	return result;
 }
 
+// A parquet min / max of a fixed-width column (`width` little-endian bytes) as a value of `type`; NULL if `type`
+// isn't one it decodes.
+Value StatValue(const string &bytes, const LogicalType &type, idx_t width) {
+	if (bytes.size() != width || (width != 4 && width != 8)) {
+		return Value(type);
+	}
+	int64_t v;
+	if (width == 4) {
+		int32_t v32;
+		memcpy(&v32, bytes.data(), 4);
+		v = v32;
+	} else {
+		memcpy(&v, bytes.data(), 8);
+	}
+	switch (type.id()) {
+	case LogicalTypeId::INTEGER:
+		return Value::INTEGER(static_cast<int32_t>(v));
+	case LogicalTypeId::BIGINT:
+		return Value::BIGINT(v);
+	case LogicalTypeId::DATE:
+		return Value::DATE(date_t(static_cast<int32_t>(v)));
+	case LogicalTypeId::TIMESTAMP:
+		return Value::TIMESTAMP(timestamp_t(v));
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return Value::TIMESTAMPTZ(timestamp_tz_t(v));
+	case LogicalTypeId::DECIMAL:
+		if (width == 4) {
+			return Value::DECIMAL(static_cast<int32_t>(v), DecimalType::GetWidth(type), DecimalType::GetScale(type));
+		}
+		return Value::DECIMAL(v, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+	default:
+		return Value(type);
+	}
+}
+
 // Row-group statistics as DuckDB statistics, for pruning; nullptr if they can't be used. Floating-point columns
 // aren't pruned on min/max (a NaN, which sorts above every number in DuckDB, isn't in parquet's min/max), nor
 // unsigned ones.
@@ -281,37 +323,7 @@ unique_ptr<BaseStatistics> NativeStats(const openzl_bridge::ColumnChunkStats &st
 	bool useful = false;
 	if (stats.has_min_max && stats.min.size() == width && stats.max.size() == width && id != LogicalTypeId::FLOAT &&
 	    id != LogicalTypeId::DOUBLE && id != LogicalTypeId::UINTEGER && id != LogicalTypeId::UBIGINT) {
-		auto value = [&](const string &bytes) -> Value {
-			int64_t v;
-			if (width == 4) {
-				int32_t v32;
-				memcpy(&v32, bytes.data(), 4);
-				v = v32;
-			} else {
-				memcpy(&v, bytes.data(), 8);
-			}
-			switch (id) {
-			case LogicalTypeId::INTEGER:
-				return Value::INTEGER(static_cast<int32_t>(v));
-			case LogicalTypeId::BIGINT:
-				return Value::BIGINT(v);
-			case LogicalTypeId::DATE:
-				return Value::DATE(date_t(static_cast<int32_t>(v)));
-			case LogicalTypeId::TIMESTAMP:
-				return Value::TIMESTAMP(timestamp_t(v));
-			case LogicalTypeId::TIMESTAMP_TZ:
-				return Value::TIMESTAMPTZ(timestamp_tz_t(v));
-			case LogicalTypeId::DECIMAL:
-				if (width == 4) {
-					return Value::DECIMAL(static_cast<int32_t>(v), DecimalType::GetWidth(type),
-					                      DecimalType::GetScale(type));
-				}
-				return Value::DECIMAL(v, DecimalType::GetWidth(type), DecimalType::GetScale(type));
-			default:
-				return Value(type);
-			}
-		};
-		auto min = value(stats.min), max = value(stats.max);
+		auto min = StatValue(stats.min, type, width), max = StatValue(stats.max, type, width);
 		if (!min.IsNull() && !max.IsNull()) {
 			NumericStats::SetMin(*result, min);
 			NumericStats::SetMax(*result, max);
@@ -1175,7 +1187,206 @@ unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet 
 	return result;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Ungrouped count(*) / count(column) / min / max over an archive, answered from the row-group statistics in its chunk
+// footers without decompressing anything. DuckDB does this itself for one parquet file, but not for the chunk files
+// an archive scan reads (only once the metadata of every file is in its parquet metadata cache).
+
+enum class StatsAggregateKind { COUNT_STAR, COUNT, MIN, MAX };
+
+struct StatsAggregate {
+	StatsAggregateKind kind;
+	column_t column = 0; // the scan's column (not for COUNT_STAR)
+};
+
+// The aggregate's result from the row-group statistics of every chunk the scan reads; false if they can't give it
+// exactly. min / max need exact statistics (as the parquet reader's own rewrite does) in every row group that has a
+// value, and aren't taken from floating-point columns (parquet's min / max leave NaN out; DuckDB orders it above
+// every number) nor unsigned ones (whose statistics may follow signed order).
+bool StatsAggregateValue(const NativeScanBindData &bind, const StatsAggregate &aggregate,
+                         const LogicalType &result_type, Value &result) {
+	if (aggregate.kind == StatsAggregateKind::COUNT_STAR) {
+		result = Value::BIGINT(NumericCast<int64_t>(bind.total_rows));
+	} else {
+		const auto col = aggregate.column;
+		const auto &type = bind.types[col];
+		const auto id = type.id();
+		const bool is_min = aggregate.kind == StatsAggregateKind::MIN;
+		if (aggregate.kind != StatsAggregateKind::COUNT &&
+		    (id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE || id == LogicalTypeId::UINTEGER ||
+		     id == LogicalTypeId::UBIGINT)) {
+			return false;
+		}
+		int64_t count = 0;
+		Value best;
+		bool have = false;
+		for (auto &file : bind.files) {
+			auto &chunk = file.archive->chunks[file.chunk];
+			const idx_t leaf = file.leaf_of_column[col];
+			for (auto &group : chunk.layout.row_groups) {
+				auto &stats = group.columns[leaf].stats;
+				const auto rows = static_cast<int64_t>(group.num_rows);
+				if (!stats.has_null_count || stats.null_count < 0 || stats.null_count > rows) {
+					return false;
+				}
+				if (aggregate.kind == StatsAggregateKind::COUNT) {
+					count += rows - stats.null_count;
+					continue;
+				}
+				if (stats.null_count == rows) {
+					continue; // no value in this row group
+				}
+				if (!stats.has_min_max || !stats.min_exact || !stats.max_exact) {
+					return false;
+				}
+				const string &bytes = is_min ? stats.min : stats.max;
+				Value value;
+				if (id == LogicalTypeId::VARCHAR) {
+					if (!ValidUtf8(bytes.data(), bytes.size())) {
+						return false;
+					}
+					value = Value(bytes);
+				} else if (id == LogicalTypeId::BLOB) {
+					value = Value::BLOB(const_data_ptr_cast(bytes.data()), bytes.size());
+				} else {
+					value = StatValue(bytes, type, bind.widths[col]);
+				}
+				if (value.IsNull()) {
+					return false;
+				}
+				if (!have || (is_min ? value < best : value > best)) {
+					best = std::move(value);
+					have = true;
+				}
+			}
+		}
+		if (aggregate.kind == StatsAggregateKind::COUNT) {
+			result = Value::BIGINT(count);
+		} else {
+			result = have ? std::move(best) : Value(type);
+		}
+	}
+	if (result.type() != result_type) {
+		auto cast = result.DefaultTryCastAs(result_type);
+		if (!cast) {
+			return false;
+		}
+		result = std::move(*cast);
+	}
+	return true;
+}
+
+// Replaces an ungrouped aggregate of only count(*), count(column), min and max over an archive scan (through
+// column-only projections, with no filter) by its result. True if it did.
+bool TryStatsAggregates(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+	if (op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return false;
+	}
+	auto &aggr = op->Cast<LogicalAggregate>();
+	if (!aggr.groups.empty() || !aggr.grouping_functions.empty() || aggr.expressions.empty()) {
+		return false;
+	}
+	vector<reference<LogicalProjection>> projections;
+	reference<LogicalOperator> child = *aggr.children[0];
+	while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		projections.push_back(child.get().Cast<LogicalProjection>());
+		child = *child.get().children[0];
+	}
+	if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = child.get().Cast<LogicalGet>();
+	if (get.table_filters.HasFilters() || get.extra_info.sample_options) {
+		return false;
+	}
+	vector<StatsAggregate> aggregates;
+	bool needs_column = false;
+	for (auto &expr : aggr.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return false;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		if (aggregate.GetFilter() || aggregate.GetOrderBys() ||
+		    aggregate.StateExportMode() == AggregateStateExportMode::STATE_EXPORT) {
+			return false;
+		}
+		const string name = aggregate.Function().GetName().GetIdentifierName();
+		StatsAggregate item;
+		if (name == "count_star" && aggregate.GetChildren().empty()) {
+			item.kind = StatsAggregateKind::COUNT_STAR;
+			aggregates.push_back(item);
+			continue;
+		}
+		if (name == "count" && !aggregate.IsDistinct()) {
+			item.kind = StatsAggregateKind::COUNT;
+		} else if (name == "min") {
+			item.kind = StatsAggregateKind::MIN;
+		} else if (name == "max") {
+			item.kind = StatsAggregateKind::MAX;
+		} else {
+			return false;
+		}
+		if (aggregate.GetChildren().size() != 1 ||
+		    aggregate.GetChildren()[0]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return false;
+		}
+		// Follow the column through the projections down to the scan.
+		const auto *ref = &aggregate.GetChildren()[0]->Cast<BoundColumnRefExpression>();
+		for (auto &projection : projections) {
+			auto &projected = projection.get().GetExpression(ref->Binding());
+			if (projected.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+			    projected.GetReturnType() != ref->GetReturnType()) {
+				return false;
+			}
+			ref = &projected.Cast<BoundColumnRefExpression>();
+		}
+		if (ref->Binding().table_index != get.table_index) {
+			return false;
+		}
+		auto &column_index = get.GetColumnIndex(ref->Binding());
+		if (column_index.IsVirtualColumn() || column_index.HasChildren() ||
+		    column_index.GetPrimaryIndex() >= get.returned_types.size() ||
+		    get.returned_types[column_index.GetPrimaryIndex()] != ref->GetReturnType()) {
+			return false;
+		}
+		item.column = column_index.GetPrimaryIndex();
+		needs_column = true;
+		aggregates.push_back(item);
+	}
+	if (!needs_column) {
+		return false; // count(*) alone: read_parquet already counts from the footers
+	}
+	auto bind = TryNativeBind(context, get);
+	if (!bind) {
+		return false;
+	}
+	vector<LogicalType> types;
+	vector<unique_ptr<Expression>> values;
+	for (idx_t i = 0; i < aggregates.size(); i++) {
+		auto &expr = *aggr.expressions[i];
+		Value value;
+		if (!StatsAggregateValue(*bind, aggregates[i], expr.GetReturnType(), value)) {
+			return false;
+		}
+		types.push_back(expr.GetReturnType());
+		auto constant = make_uniq<BoundConstantExpression>(std::move(value));
+		constant->SetAlias(expr.GetAlias());
+		values.push_back(std::move(constant));
+	}
+	// As DuckDB's own rewrite (StatisticsPropagator::TryExecuteAggregates): one row of constants under the
+	// aggregate's table indexes, so nothing above needs rebinding.
+	vector<vector<unique_ptr<Expression>>> rows;
+	rows.push_back(std::move(values));
+	auto result = make_uniq<LogicalExpressionGet>(aggr.aggregate_index, std::move(types), std::move(rows));
+	result->children.push_back(make_uniq<LogicalDummyScan>(aggr.group_index));
+	op = std::move(result);
+	return true;
+}
+
 void NativeScanRewrite(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+	if (TryStatsAggregates(context, op)) {
+		return;
+	}
 	for (auto &child : op->children) {
 		NativeScanRewrite(context, child);
 	}
@@ -1205,9 +1416,10 @@ void OpenzlNativeScanOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 
 void RegisterOpenzlNativeScan(DBConfig &config) {
 	config.AddExtensionOption(kNativeScanSetting,
-	                          "Read fixed-width numeric columns of local chunked archives with the native scan instead "
-	                          "of read_parquet (read_openzl and read_parquet('openzl://...')); scans it doesn't cover "
-	                          "stay on read_parquet.",
+	                          "Read numeric and string columns of local chunked archives with the native scan instead "
+	                          "of read_parquet (read_openzl and read_parquet('openzl://...')), and answer ungrouped "
+	                          "count / min / max from the archive's statistics; scans it doesn't cover stay on "
+	                          "read_parquet.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	OptimizerExtension extension;
 	extension.optimize_function = OpenzlNativeScanOptimize;
