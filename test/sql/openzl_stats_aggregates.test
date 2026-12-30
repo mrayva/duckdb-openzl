@@ -1,0 +1,159 @@
+# name: test/sql/openzl_stats_aggregates.test
+# description: ungrouped count / min / max over a chunked archive, answered from its row-group statistics
+# group: [sql]
+
+require openzl
+
+require parquet
+
+statement ok
+CREATE TABLE t AS SELECT
+    i::INTEGER AS i,
+    (hash(i) % 1000000000)::BIGINT - 500000000 AS b,
+    CASE WHEN i % 2 = 0 THEN NULL ELSE (hash(i * 5) % 100000)::BIGINT END AS n50,
+    NULL::BIGINT AS nall,
+    CASE WHEN i >= 150000 THEN NULL ELSE i::BIGINT END AS nlate,
+    DATE '2000-01-01' + (hash(i * 19) % 9000)::INTEGER AS dt,
+    TIMESTAMP '2020-01-01' + to_microseconds((hash(i * 23) % 100000000000)::BIGINT) AS ts,
+    ((hash(i * 31) % 100000000)::BIGINT / 100::DECIMAL(9,2))::DECIMAL(9,2) AS dec4,
+    ((hash(i * 37) % 1000000000000)::BIGINT / 10000::DECIMAL(18,4))::DECIMAL(18,4) AS dec8,
+    'k' || (i % 1000) AS str,
+    CASE WHEN i % 3 = 0 THEN NULL ELSE ['ä', 'zebra', 'Apple', '', 'épsilon'][i % 5 + 1] END AS sn,
+    NULL::VARCHAR AS sall,
+    md5(i::VARCHAR)::BLOB AS bl,
+    'a long string value, well past what a string_t inlines, number ' || i AS slong,
+    CASE WHEN i % 1000 = 1 THEN 'nan'::DOUBLE ELSE (hash(i * 17) % 2000000)::DOUBLE / 3 END AS d,
+    (hash(i * 7) % 4000000000)::UINTEGER AS u
+FROM range(200000) r(i);
+
+statement ok
+COPY t TO '{TEST_DIR}/sa.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 1000000, ROW_GROUP_SIZE 10000);
+
+query I
+SELECT openzl_chunk_count('{TEST_DIR}/sa.zl') > 1;
+----
+true
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_openzl('{TEST_DIR}/sa.zl');
+
+# Answered from the statistics: no scan left in the plan.
+query II
+EXPLAIN SELECT min(b), max(b), count(*), count(n50) FROM a;
+----
+physical_plan	<!REGEX>:.*(OPENZL_NATIVE_SCAN|READ_PARQUET|PARQUET_SCAN).*
+
+query II
+EXPLAIN SELECT max(x) FROM (SELECT str AS x FROM a);
+----
+physical_plan	<!REGEX>:.*(OPENZL_NATIVE_SCAN|READ_PARQUET|PARQUET_SCAN).*
+
+# Every answer matches the table, for each type, with NULLs, all-NULL columns and NULL only in later row groups.
+foreach c i b n50 nall nlate dt ts dec4 dec8 str sn sall bl slong
+
+query I
+SELECT (SELECT [min({c})::VARCHAR, max({c})::VARCHAR, count({c})::VARCHAR, count(*)::VARCHAR] FROM a) IS NOT DISTINCT FROM (SELECT [min({c})::VARCHAR, max({c})::VARCHAR, count({c})::VARCHAR, count(*)::VARCHAR] FROM t);
+----
+true
+
+endloop
+
+query I
+SELECT (SELECT [min(i), max(b), min(n50), max(nlate)] FROM a) = (SELECT [min(i), max(b), min(n50), max(nlate)] FROM t);
+----
+true
+
+query II
+SELECT min(nall), max(sall) FROM a;
+----
+NULL	NULL
+
+# DOUBLE (NaN isn't in parquet's min / max) and unsigned columns are scanned, and still right.
+query II
+EXPLAIN SELECT max(d) FROM a;
+----
+physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query I
+SELECT (SELECT [min(d), max(d)] FROM a) IS NOT DISTINCT FROM (SELECT [min(d), max(d)] FROM t);
+----
+true
+
+query I
+SELECT (SELECT [min(u), max(u)] FROM a) = (SELECT [min(u), max(u)] FROM t);
+----
+true
+
+# Not rewritten: a filter, a DISTINCT count, a grouped aggregate, another aggregate, an expression.
+query II
+EXPLAIN SELECT max(b) FROM a WHERE i > 100;
+----
+physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
+
+query I
+SELECT (SELECT max(b) FROM a WHERE i > 100) = (SELECT max(b) FROM t WHERE i > 100);
+----
+true
+
+query I
+SELECT (SELECT count(DISTINCT str) FROM a) = (SELECT count(DISTINCT str) FROM t);
+----
+true
+
+query I
+SELECT (SELECT list((lc, mb) ORDER BY lc) FROM (SELECT i % 3 AS lc, max(b) AS mb FROM a GROUP BY ALL)) = (SELECT list((lc, mb) ORDER BY lc) FROM (SELECT i % 3 AS lc, max(b) AS mb FROM t GROUP BY ALL));
+----
+true
+
+query I
+SELECT (SELECT [max(b), sum(i)] FROM a) = (SELECT [max(b), sum(i)] FROM t);
+----
+true
+
+query I
+SELECT (SELECT max(b + 1) FROM a) = (SELECT max(b + 1) FROM t);
+----
+true
+
+query I
+SELECT (SELECT max(i::BIGINT) FROM a) = (SELECT max(i::BIGINT) FROM t);
+----
+true
+
+# Several archives in one scan.
+statement ok
+COPY (FROM t WHERE i < 50000) TO '{TEST_DIR}/sa_part1.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 300000, ROW_GROUP_SIZE 10000);
+
+statement ok
+COPY (FROM t WHERE i >= 50000) TO '{TEST_DIR}/sa_part2.zl' (FORMAT OPENZL, CHUNK_SIZE_BYTES 300000, ROW_GROUP_SIZE 10000);
+
+query I
+SELECT (SELECT [min(str), max(str), min(b)::VARCHAR, count(*)::VARCHAR, count(sn)::VARCHAR] FROM read_openzl('{TEST_DIR}/sa_part*.zl')) = (SELECT [min(str), max(str), min(b)::VARCHAR, count(*)::VARCHAR, count(sn)::VARCHAR] FROM t);
+----
+true
+
+# An empty archive.
+statement ok
+COPY (FROM t LIMIT 0) TO '{TEST_DIR}/sa_empty.zl' (FORMAT OPENZL);
+
+query III
+SELECT min(b), max(str), count(n50) FROM read_openzl('{TEST_DIR}/sa_empty.zl');
+----
+NULL	NULL	0
+
+# Turned off with the native scan: the same answers by scanning.
+statement ok
+SET openzl_native_scan = false;
+
+query II
+EXPLAIN SELECT min(b), max(b) FROM a;
+----
+physical_plan	<REGEX>:.*(READ_PARQUET|PARQUET_SCAN).*
+
+query I
+SELECT (SELECT [min(b), max(b), count(n50)] FROM a) = (SELECT [min(b), max(b), count(n50)] FROM t);
+----
+true
+
+statement ok
+RESET openzl_native_scan;
