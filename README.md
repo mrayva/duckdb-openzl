@@ -692,14 +692,13 @@ Same server and archive (20ms per request, 4 threads, best of 3); `read_parquet`
 | `sum(Bid_Price)` | 0.29s | 0.26s | **0.17s** | 84 / 100 | 0.30s | 0.27s | **0.18s** |
 | `GROUP BY Exchange` | 0.29s | 0.26s | **0.16s** | 83 / 85 | 0.29s | 0.27s | **0.18s** |
 | `WHERE Time BETWEEN ...` (most chunks) | 0.35s | 0.34s | **0.30s** | 171 / 138 | 0.44s | 0.44s | **0.34s** |
-| all 30 columns hashed | **0.89s** | 0.99s | 1.17s | 240 / 212 | **0.91s** | 1.01s | 1.22s |
+| all 30 columns hashed | **0.89s** | 0.99s | 1.17s (after v0.2.4: 1.12s) | 240 / 212 | **0.91s** | 1.01s | 1.22s |
 | `min(Bid_Price), max(Symbol), count(Offer_Size)` | 0.32s | 0.27s | **0.06s** | 3 / 133 | 0.35s | 0.29s | **0.07s** |
 
-Hashing all 30 columns is the native scan's slower case locally too (see the string queries table): it decodes 20
-string columns on DuckDB's threads, where `read_parquet` spreads more of the work over other threads (after v0.2.3,
-local scans decompress ahead on idle cores too, which narrowed the gap locally; remote scans already decompressed on
-the fetch pool). Scans of up to about five string columns are faster natively (five: 0.36s vs 0.39s, 8 threads); where
-a scan of many string columns matters, `SET openzl_native_scan = false` reads it as before.
+Hashing all 30 columns is the native scan's slower case remotely: it decodes 20 string columns on DuckDB's 4 threads,
+where `read_parquet` spreads more of the work over other threads. (Locally the native scan is now ahead on it too; see
+the wide scans table.) Scans of up to about five string columns are faster natively (five: 0.36s vs 0.39s, 8 threads);
+where a remote scan of many string columns matters, `SET openzl_native_scan = false` reads it as before.
 The native scan's results were checked against `read_parquet` over HTTP with the differential test (about 2,100 queries
 over synthetic and NBBO archives and every container layout, about 1,100 of them on the native scan, 1 and 8 threads:
 no difference), under AddressSanitizer too, and on an archive rewritten between two queries of one session.
@@ -884,7 +883,9 @@ the parquet path over an archive doesn't:
 
 - *No parquet decoding in between.* Plain pages are one copy from the decompressed frame into the vector; dictionary pages
   are unpacked eight indexes at a time. Strings aren't copied at all: the vectors point into the decompressed frame,
-  which they keep alive.
+  which they keep alive. After v0.2.4 each column chunk is decoded one vector (2,048 rows) at a time, as each vector is
+  output, instead of a whole row group up front: what a scan thread decodes stays in its cache, and a vector a filter
+  rules out entirely isn't decoded for the other columns.
 - *Dictionary vectors.* A column chunk whose pages are all dictionary-encoded comes out as DuckDB dictionary vectors
   over the chunk's dictionary (as the parquet reader does), so grouping, hashing and joins work per dictionary entry; a
   filter on such a column runs once per dictionary entry instead of once per row. A column chunk that is NULL throughout
@@ -946,24 +947,27 @@ The all-columns hash is the prices-as-plain-values layout again. The native scan
 against `read_parquet`'s 6.5s with 8 threads, whose read-ahead threads put it ahead on wall time until DuckDB has all the
 cores (24 threads: native 0.41s, `read_parquet` 0.47s).
 
-Wide string scans after v0.2.3 (official v2.0.1 CLI, 12 cores / 24 hardware threads, best of 3, frames not cached).
-Two changes: a string column whose vector holds one value throughout stays a dictionary vector (DuckDB hashes a
-dictionary's entries once, but a constant string again for every row it combines with), and the decompress-ahead
-above.
+Wide scans after v0.2.4 (official v2.0.1 CLI, 12 cores / 24 hardware threads, best of 3, frames not cached), with
+each column decoded a vector at a time (above). v0.2.4 itself kept a string column whose vector holds one value as a
+dictionary vector (DuckDB hashes a dictionary's entries once, but a constant string again for every row it combines
+with) and added the decompress-ahead (above). `read_parquet` is the current build with `SET openzl_native_scan = false`.
 
-| Query | threads | native, v0.2.3 | native, now | `read_parquet` |
-|---|---|---|---|---|
-| 10 string columns hashed | 4 | 0.28s | 0.16s | 0.16s |
-| 10 string columns hashed | 6 | 0.19s | 0.13s | 0.13s |
-| 10 string columns hashed | 8 | 0.16s | 0.13s | **0.12s** |
-| 10 string columns hashed | 24 | 0.15s | 0.15s | **0.12s** |
-| all 30 columns hashed | 4 | 0.69s | 0.61s | **0.51s** |
-| all 30 columns hashed | 6 | 0.50s | 0.44s | 0.44s |
-| all 30 columns hashed | 8 | 0.45s | 0.46s | **0.42s** |
-| all 30 columns hashed | 24 | **0.41s** | 0.42s | 0.47s |
+| Query | threads | native, v0.2.4 | native, now | `read_parquet` | zstd parquet |
+|---|---|---|---|---|---|
+| 10 string columns hashed | 4 | 0.17s | **0.13s** | 0.16s | 0.21s |
+| 10 string columns hashed | 8 | 0.13s | **0.09s** | 0.11s | 0.12s |
+| 10 string columns hashed | 24 | 0.15s | **0.07s** | 0.13s | 0.08s |
+| 10 numeric columns hashed | 4 | 0.18s | **0.15s** | 0.26s | 0.21s |
+| 10 numeric columns hashed | 8 | 0.20s | 0.14s | 0.27s | **0.13s** |
+| 10 numeric columns hashed | 24 | 0.22s | 0.13s | 0.31s | **0.08s** |
+| all 30 columns hashed | 4 | 0.59s | **0.48s** | 0.51s | 0.58s |
+| all 30 columns hashed | 8 | 0.42s | **0.31s** | 0.39s | 0.34s |
+| all 30 columns hashed | 24 | 0.43s | 0.27s | 0.48s | **0.22s** |
+| `sum(Bid_Price)` | 24 | 0.018s | **0.008s** | 0.038s | 0.012s |
 
-`read_parquet` is still clearly ahead on the all-columns hash with 4 threads and on the 10-column hash with all the
-cores; where that matters, `SET openzl_native_scan = false` reads it as before.
+The native scan is now ahead of `read_parquet` on each of these. Where zstd parquet stays ahead (the numeric and
+all-columns hashes with 8 or more threads) it's the prices-as-plain-values layout again. With one thread,
+`read_parquet` is still faster on `sum(Bid_Price)` (0.047s against 0.088s), on its read-ahead threads.
 
 **count / min / max from statistics** (after v0.2.2; with `openzl_native_scan`). An ungrouped aggregate of only
 `count(*)`, `count(column)`, `min` and `max` over an archive, with no `WHERE`, is answered from the row-group

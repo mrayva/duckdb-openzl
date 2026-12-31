@@ -727,24 +727,26 @@ struct NativeScanGlobal : public GlobalTableFunctionState {
 	}
 };
 
+// One column of the row group being read. The row group's column chunk is read a vector at a time (DecodeVector):
+// `values` / `indexes` / `valid` hold the rows of the vector last decoded, from row `vector_start` of the row group.
 struct DecodedColumn {
-	unique_ptr<data_t[]> values;
+	openzl_bridge::ColumnChunkReader reader;
+	idx_t reader_row = 0;                           // rows of the row group the reader has gone past
+	idx_t vector_start = DConstants::INVALID_INDEX; // the decoded vector's first row (INVALID_INDEX: none yet)
+	unique_ptr<data_t[]> values; // STANDARD_VECTOR_SIZE values (strings: ByteArrayRef, then string_t)
 	// String columns: the column file the values point into (kept alive by the vectors that reference it).
 	std::shared_ptr<const NativeMini> source;
-	// A dictionary-encoded string chunk: per row its dictionary index (the NULL slot for a NULL), and the dictionary
-	// as a DuckDB dictionary entry (its last entry NULL when the column is OPTIONAL) for dictionary vectors.
+	// A dictionary-encoded chunk: per row its dictionary index (the NULL slot for a NULL), and the dictionary as a
+	// DuckDB dictionary entry (its last entry NULL when the column is OPTIONAL) for dictionary vectors.
 	bool dictionary_encoded = false;
 	// Every row NULL (the row group's statistics say so): nothing decoded, a constant NULL.
 	bool all_null = false;
-	std::string dictionary_bytes; // fixed-width dictionary values, as decoded
-	unique_ptr<uint32_t[]> indexes;
-	idx_t index_capacity = 0;
+	unique_ptr<uint32_t[]> indexes; // STANDARD_VECTOR_SIZE
 	buffer_ptr<DictionaryEntry> dictionary;
-	idx_t dictionary_size = 0; // entries in `dictionary`, NULL slot included
-	std::vector<openzl_bridge::ByteArrayRef> dictionary_refs;
-	idx_t serial = 0;   // which decoded row group the dictionary belongs to (for the filter results below)
-	idx_t capacity = 0; // rows
-	std::vector<uint8_t> valid;
+	idx_t dictionary_size = 0;  // entries in `dictionary`, NULL slot included
+	idx_t serial = 0;           // which decoded row group the dictionary belongs to (for the filter results below)
+	std::vector<uint8_t> valid; // per row of the vector; empty when none is NULL
+	std::vector<uint8_t> valid_scratch;
 };
 
 struct NativeScanLocal : public LocalTableFunctionState {
@@ -757,8 +759,8 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	// Column files no longer used (by this scan or the cache), their buffers reused for the next ones.
 	vector<std::shared_ptr<NativeMini>> spare;
 	// Drops the column files `keep` doesn't list (all of them when it's null): to `spare` unless something else (the
-	// cache) still holds them. Row groups are decoded whole, and a column's frames cover consecutive row groups, so
-	// a file the next row group doesn't use is done with.
+	// cache) still holds them. A row group's column chunks are read before the next row group's, and a column's frames
+	// cover consecutive row groups, so a file the next row group doesn't use is done with.
 	void ReleaseMinis(NativeScanGlobal &global, const std::vector<uint64_t> *keep = nullptr) {
 		for (auto it = minis.begin(); it != minis.end();) {
 			if (keep && std::find(keep->begin(), keep->end(), it->first) != keep->end()) {
@@ -1317,6 +1319,18 @@ struct NativeMiniHolder : public AuxiliaryDataHolder {
 };
 
 // Decodes every needed column of the row group.
+[[noreturn]] void ThrowDecodeError(const NativeScanBindData &bind, const NativeFile &file, column_t col,
+                                   const string &error) {
+	if (bind.types[col].id() == LogicalTypeId::VARCHAR && error == "invalid UTF-8 in a string column") {
+		throw InvalidInputException("Invalid string encoding found in Parquet file \"%s\": a value of "
+		                            "column \"%s\" is not valid UTF8!",
+		                            file.archive->path, bind.names[col]);
+	}
+	throw IOException("openzl native scan: %s: %s", file.archive->path, error);
+}
+
+// Opens the row group's column chunks (page headers and dictionaries); their rows are decoded a vector at a time by
+// DecodeVector.
 void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, NativeScanLocal &local,
                     const NativeFile &file, idx_t rg) {
 	LoadMinis(global, local, file, rg);
@@ -1330,6 +1344,8 @@ void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, Na
 		out.all_null = AllNull(layout, group.num_rows);
 		out.dictionary_encoded = false;
 		out.source = nullptr;
+		out.reader_row = 0;
+		out.vector_start = DConstants::INVALID_INDEX;
 		if (out.all_null) {
 			continue;
 		}
@@ -1340,45 +1356,25 @@ void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, Na
 		}
 		auto &cf = mini.chunks[layout.mini_row_group];
 		const idx_t width = bind.widths[col];
-		if (out.capacity < group.num_rows) {
-			out.values = unique_ptr<data_t[]>(new data_t[group.num_rows * width]);
-			out.capacity = group.num_rows;
-		}
-		if (out.index_capacity < group.num_rows) {
-			out.indexes = unique_ptr<uint32_t[]>(new uint32_t[group.num_rows]);
-			out.index_capacity = group.num_rows;
+		if (!out.values) {
+			out.values = unique_ptr<data_t[]>(new data_t[STANDARD_VECTOR_SIZE * MaxValue<idx_t>(width, 16)]);
+			out.indexes = unique_ptr<uint32_t[]>(new uint32_t[STANDARD_VECTOR_SIZE]);
+			out.valid_scratch.resize(STANDARD_VECTOR_SIZE);
 		}
 		string error;
-		const char *chunk_bytes = mini.Data() + cf.offset;
 		const auto &type = bind.types[col];
 		const bool is_string = type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB;
-		bool dictionary_encoded = false;
-		idx_t entries = 0;
-		if (is_string) {
-			auto refs = reinterpret_cast<openzl_bridge::ByteArrayRef *>(out.values.get());
-			if (!openzl_bridge::DecodeByteArrayChunk(chunk_bytes, cf.size, group.num_rows, bind.optional[col], refs,
-			                                         out.indexes.get(),
-			                                         type.id() == LogicalTypeId::VARCHAR ? ValidUtf8 : nullptr,
-			                                         out.dictionary_refs, dictionary_encoded, out.valid, error)) {
-				if (type.id() == LogicalTypeId::VARCHAR && error == "invalid UTF-8 in a string column") {
-					throw InvalidInputException("Invalid string encoding found in Parquet file \"%s\": a value of "
-					                            "column \"%s\" is not valid UTF8!",
-					                            file.archive->path, bind.names[col]);
-				}
-				throw IOException("openzl native scan: %s: %s", file.archive->path, error);
-			}
-			entries = out.dictionary_refs.size();
-		} else {
-			if (!openzl_bridge::DecodeFixedWidthChunk(chunk_bytes, cf.size, group.num_rows, width, bind.optional[col],
-			                                          reinterpret_cast<char *>(out.values.get()), out.indexes.get(),
-			                                          out.dictionary_bytes, dictionary_encoded, out.valid, error)) {
-				throw IOException("openzl native scan: %s: %s", file.archive->path, error);
-			}
-			entries = out.dictionary_bytes.size() / width;
+		if (!out.reader.Open(mini.Data() + cf.offset, cf.size, group.num_rows, is_string ? 0 : width,
+		                     bind.optional[col], type.id() == LogicalTypeId::VARCHAR ? ValidUtf8 : nullptr, error)) {
+			ThrowDecodeError(bind, file, col, error);
 		}
-		out.dictionary_encoded = dictionary_encoded;
-		if (dictionary_encoded) {
+		if (is_string) {
+			out.source = local.minis.at(layout.mini);
+		}
+		out.dictionary_encoded = out.reader.DictionaryEncoded();
+		if (out.dictionary_encoded) {
 			// The dictionary as a DuckDB dictionary entry; the last entry is the NULL slot of an OPTIONAL column.
+			const idx_t entries = out.reader.DictionaryCount();
 			out.dictionary_size = entries + (bind.optional[col] ? 1 : 0);
 			out.dictionary = DictionaryVector::CreateReusableDictionary(type, out.dictionary_size);
 			auto &data = out.dictionary->data;
@@ -1387,27 +1383,60 @@ void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, Na
 			validity.Reset(out.dictionary_size);
 			if (is_string) {
 				auto strings = reinterpret_cast<string_t *>(dst);
+				auto &refs = out.reader.ByteDictionary();
 				for (idx_t e = 0; e < entries; e++) {
-					const auto ref = out.dictionary_refs[e];
+					const auto ref = refs[e];
 					strings[e] = ref.data ? string_t(ref.data, ref.length) : string_t();
 				}
 				StringVector::AddAuxiliaryData(data, make_uniq<NativeMiniHolder>(local.minis.at(layout.mini)));
 			} else if (entries) {
-				memcpy(dst, out.dictionary_bytes.data(), entries * width);
+				memcpy(dst, out.reader.FixedDictionary().data(), entries * width);
 			}
 			if (bind.optional[col]) {
 				memset(dst + entries * width, 0, width);
 				validity.SetInvalid(entries);
 			}
-		} else if (is_string) {
-			// In place: each 16-byte reference becomes a 16-byte string_t (inlined when short).
-			auto refs = reinterpret_cast<openzl_bridge::ByteArrayRef *>(out.values.get());
-			auto strings = reinterpret_cast<string_t *>(out.values.get());
-			for (idx_t r = 0; r < group.num_rows; r++) {
-				const auto ref = refs[r];
-				strings[r] = ref.data ? string_t(ref.data, ref.length) : string_t();
-			}
-			out.source = local.minis.at(layout.mini);
+		}
+	}
+}
+
+// Decodes rows [start, start + n) of the row group's column p (its reader moving past rows not asked for).
+void DecodeVector(const NativeScanBindData &bind, NativeScanGlobal &global, NativeScanLocal &local, idx_t p,
+                  idx_t start, idx_t n) {
+	auto &out = local.columns[p];
+	if (out.vector_start == start || out.all_null) {
+		return;
+	}
+	const column_t col = global.column_ids[p];
+	auto &file = global.files[global.units[local.unit].file];
+	string error;
+	if (out.reader_row < start) {
+		if (!out.reader.Skip(start - out.reader_row, error)) {
+			ThrowDecodeError(bind, file, col, error);
+		}
+		out.reader_row = start;
+	}
+	D_ASSERT(out.reader_row == start);
+	void *dst = out.dictionary_encoded ? static_cast<void *>(out.indexes.get()) : static_cast<void *>(out.values.get());
+	bool any_null = false;
+	if (!out.reader.Read(n, dst, out.valid_scratch.data(), any_null, error)) {
+		ThrowDecodeError(bind, file, col, error);
+	}
+	out.reader_row = start + n;
+	out.vector_start = start;
+	if (any_null) {
+		out.valid.assign(out.valid_scratch.begin(), out.valid_scratch.begin() + n);
+	} else {
+		out.valid.clear();
+	}
+	const auto &type = bind.types[col];
+	if (!out.dictionary_encoded && (type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB)) {
+		// In place: each 16-byte reference becomes a 16-byte string_t (inlined when short).
+		auto refs = reinterpret_cast<openzl_bridge::ByteArrayRef *>(out.values.get());
+		auto strings = reinterpret_cast<string_t *>(out.values.get());
+		for (idx_t r = 0; r < n; r++) {
+			const auto ref = refs[r];
+			strings[r] = ref.data ? string_t(ref.data, ref.length) : string_t();
 		}
 	}
 }
@@ -1486,6 +1515,7 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			if (!views[p]) {
 				const column_t col = global.column_ids[p];
 				auto &decoded = local.columns[p];
+				DecodeVector(bind, global, local, p, start, n);
 				if (decoded.dictionary_encoded) {
 					// A flat copy of the slice's values (strings point into the column file, alive meanwhile).
 					views[p] = make_uniq<Vector>(bind.types[col], n);
@@ -1493,7 +1523,7 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 					auto dict = FlatVector::GetData(decoded.dictionary->data);
 					auto &dict_validity = FlatVector::Validity(decoded.dictionary->data);
 					auto &validity = FlatVector::ValidityMutable(*views[p]);
-					const uint32_t *ix = decoded.indexes.get() + start;
+					const uint32_t *ix = decoded.indexes.get();
 					const idx_t width = bind.widths[col];
 					for (idx_t r = 0; r < n; r++) {
 						memcpy(dst + r * width, dict + static_cast<idx_t>(ix[r]) * width, width);
@@ -1503,11 +1533,11 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 					}
 					return *views[p];
 				}
-				views[p] = make_uniq<Vector>(bind.types[col], decoded.values.get() + start * bind.widths[col], n);
+				views[p] = make_uniq<Vector>(bind.types[col], decoded.values.get(), n);
 				if (!decoded.valid.empty()) {
 					auto &validity = FlatVector::ValidityMutable(*views[p]);
 					for (idx_t r = 0; r < n; r++) {
-						if (!decoded.valid[start + r]) {
+						if (!decoded.valid[r]) {
 							validity.SetInvalid(r);
 						}
 					}
@@ -1539,7 +1569,8 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 					}
 					filter.pass_serial = decoded.serial;
 				}
-				const uint32_t *ix = decoded.indexes.get() + start;
+				DecodeVector(bind, global, local, filter.column, start, n);
+				const uint32_t *ix = decoded.indexes.get();
 				idx_t kept = 0;
 				for (idx_t i = 0; i < approved; i++) {
 					const idx_t r = sel.get_index(i);
@@ -1567,8 +1598,9 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 				ConstantVector::SetNull(vec, true);
 				continue;
 			}
+			DecodeVector(bind, global, local, p, start, n);
 			if (decoded.dictionary_encoded) {
-				const uint32_t *ix = decoded.indexes.get() + start;
+				const uint32_t *ix = decoded.indexes.get();
 				if (approved == n && n > 0 && vec.GetType().InternalType() != PhysicalType::VARCHAR) {
 					// Every row the same entry (a constant or nearly constant column): a constant vector, which what
 					// reads it handles once instead of per row. Not for strings: DuckDB hashes a string dictionary
@@ -1600,13 +1632,13 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			if (decoded.source) {
 				StringVector::AddAuxiliaryData(vec, make_uniq<NativeMiniHolder>(decoded.source));
 			}
-			const_data_ptr_t src = decoded.values.get() + start * width;
+			const_data_ptr_t src = decoded.values.get();
 			if (approved == n) {
 				memcpy(dst, src, n * width);
 				if (!decoded.valid.empty()) {
 					auto &validity = FlatVector::ValidityMutable(vec);
 					for (idx_t r = 0; r < n; r++) {
-						if (!decoded.valid[start + r]) {
+						if (!decoded.valid[r]) {
 							validity.SetInvalid(r);
 						}
 					}
@@ -1622,7 +1654,7 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 				if (!decoded.valid.empty()) {
 					auto &validity = FlatVector::ValidityMutable(vec);
 					for (idx_t r = 0; r < approved; r++) {
-						if (!decoded.valid[start + sel.get_index(r)]) {
+						if (!decoded.valid[sel.get_index(r)]) {
 							validity.SetInvalid(r);
 						}
 					}
