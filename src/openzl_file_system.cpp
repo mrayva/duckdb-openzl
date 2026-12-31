@@ -572,6 +572,13 @@ namespace {
 void RunFetches(size_t n, const std::function<void(size_t)> &work) {
 	FetchPool::Get().Run(n, work);
 }
+} // namespace
+
+void OpenzlSubmitFetch(std::function<void()> task) {
+	FetchPool::Get().Submit(std::move(task));
+}
+
+namespace {
 
 // Remote: most bytes one request fetches. A longer read is cut into equal parts fetched in parallel: one connection
 // to object storage delivers well under its bandwidth (S3: roughly 50-100MB/s per GET), so a scan reading 8MiB of
@@ -1023,7 +1030,7 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::StoreColumn(size_t 
 	return column;
 }
 
-std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t column_index) {
+std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t column_index, bool read_ahead) {
 	auto &b = *bundle;
 	std::lock_guard<std::mutex> column_guard(*b.column_locks[column_index]);
 	if (b.columns[column_index]) {
@@ -1037,7 +1044,7 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	}
 	auto &col = b.index.columns[column_index];
 	// The first frame of a leaf in this chunk: a scan is starting on that column here, so send for the next chunk's.
-	if (heads && !b.leaves.empty() && !b.wide &&
+	if (read_ahead && heads && !b.leaves.empty() && !b.wide &&
 	    (column_index == 0 || b.leaves[column_index - 1] != b.leaves[column_index])) {
 		PrefetchAhead(heads, chunk_index, {b.leaves[column_index]});
 	}
@@ -1056,7 +1063,7 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	// twice.
 	std::vector<std::unique_lock<std::mutex>> ahead;
 	uint64_t end = col.frame_offset + col.frame_length;
-	if (!b.leaves.empty()) {
+	if (read_ahead && !b.leaves.empty()) {
 		for (size_t k = column_index + 1; k < b.index.columns.size() && b.leaves[k] == b.leaves[column_index]; k++) {
 			auto &next = b.index.columns[k];
 			if (next.frame_offset != end || end + next.frame_length - col.frame_offset > kReadAheadBytes) {
@@ -1089,8 +1096,53 @@ std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::LoadColumn(size_t c
 	return StoreColumn(column_index, bytes);
 }
 
-void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
+const openzl_bridge::BundleIndex &OpenzlChunkData::GetBundleIndex() {
+	if (!IsBundle()) {
+		throw InternalException("OpenzlFileSystem: %s is not a column bundle", label);
+	}
+	return bundle->index;
+}
+
+std::shared_ptr<const openzl_bridge::Bytes> OpenzlChunkData::TakeColumn(size_t column_index) {
+	auto column = LoadColumn(column_index, false);
 	auto &b = *bundle;
+	std::lock_guard<std::mutex> column_guard(*b.column_locks[column_index]);
+	if (b.columns[column_index]) {
+		b.cached_bytes -= b.columns[column_index]->size;
+		b.columns[column_index].reset();
+	}
+	return column;
+}
+
+void OpenzlChunkData::DropReadAhead() {
+	if (!IsBundle()) {
+		return;
+	}
+	auto &b = *bundle;
+	for (size_t c = 0; c < b.pending.size(); c++) {
+		std::unique_lock<std::mutex> column_guard(*b.column_locks[c], std::try_to_lock);
+		if (column_guard.owns_lock() && !b.pending[c].empty()) {
+			b.cached_bytes -= b.pending[c].size();
+			string().swap(b.pending[c]);
+		}
+	}
+}
+
+void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted, bool read_ahead, bool decompress) {
+	auto &b = *bundle;
+	// A read of many leaves at once is a wide scan (as ReadBundle decides for the parquet reader's reads): it doesn't
+	// prefetch the next chunk.
+	if (read_ahead && !b.leaves.empty() && !b.wide) {
+		std::vector<uint64_t> wanted_leaves;
+		for (auto c : wanted) {
+			wanted_leaves.push_back(b.leaves[c]);
+		}
+		std::sort(wanted_leaves.begin(), wanted_leaves.end());
+		if (std::unique(wanted_leaves.begin(), wanted_leaves.end()) - wanted_leaves.begin() >
+		    static_cast<std::ptrdiff_t>(kFramePrefetchMaxLeaves)) {
+			b.wide = true;
+		}
+	}
 	// Claim each wanted frame not loaded or being loaded by another read, then the same field's next frames as in
 	// LoadColumn (read-ahead, kept compressed). Frames another read holds are skipped: the caller's LoadColumn waits.
 	struct Item {
@@ -1103,7 +1155,7 @@ void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
 	std::vector<char> claimed(b.index.columns.size(), 0);
 	// The first frame of a leaf in this chunk: a scan is starting on that column here, so send for the next chunk's
 	// (all such leaves in one plan, as LoadColumn does for one).
-	if (heads && !b.leaves.empty() && !b.wide) {
+	if (read_ahead && heads && !b.leaves.empty() && !b.wide) {
 		std::vector<uint64_t> starting;
 		for (auto c : wanted) {
 			if (c == 0 || b.leaves[c - 1] != b.leaves[c]) {
@@ -1119,7 +1171,7 @@ void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
 			continue;
 		}
 		std::unique_lock<std::mutex> lock(*b.column_locks[c], std::try_to_lock);
-		if (!lock.owns_lock() || b.columns[c]) {
+		if (!lock.owns_lock() || b.columns[c] || (!decompress && !b.pending[c].empty())) {
 			continue;
 		}
 		claimed[c] = 1;
@@ -1141,7 +1193,7 @@ void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
 		}
 		item.bytes.clear();
 		items.push_back(std::move(item));
-		if (b.leaves.empty()) {
+		if (!read_ahead || b.leaves.empty()) {
 			continue;
 		}
 		uint64_t end = col.frame_offset + col.frame_length;
@@ -1214,18 +1266,18 @@ void OpenzlChunkData::LoadColumns(const std::vector<size_t> &wanted) {
 		}
 		string().swap(range.bytes);
 	}
-	std::vector<size_t> decompress;
+	std::vector<size_t> to_decompress;
 	for (size_t i = 0; i < items.size(); i++) {
-		if (items[i].wanted) {
-			decompress.push_back(i);
+		if (items[i].wanted && decompress) {
+			to_decompress.push_back(i);
 		} else {
 			b.cached_bytes += items[i].bytes.size();
 			b.pending[items[i].column] = std::move(items[i].bytes);
 		}
 	}
-	for (auto k : decompress) {
-		StoreColumn(items[k].column, items[k].bytes);
-	}
+	// In parallel: each column's lock is held by this thread, and StoreColumn touches only that column (and atomics).
+	FetchPool::Get().Run(to_decompress.size(),
+	                     [&](size_t i) { StoreColumn(items[to_decompress[i]].column, items[to_decompress[i]].bytes); });
 }
 
 void OpenzlChunkData::ReadBundle(char *out, uint64_t n, uint64_t location) {

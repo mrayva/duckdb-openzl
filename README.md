@@ -648,7 +648,7 @@ single-process Python server, which itself became the bottleneck under the archi
 server CPU in a 1.3s full scan); the others on a multi-process one, which serves parquet as fast as before. The last
 two columns cap each connection at 100MB/s, roughly what one S3 GET delivers:
 
-| Query | zstd parquet | v0.2.0 | v0.2.1 | now | requests (now / parquet) | parquet, 100MB/s | v0.2.1, 100MB/s | now, 100MB/s |
+| Query | zstd parquet | v0.2.0 | v0.2.1 | v0.2.2 | requests (v0.2.2 / parquet) | parquet, 100MB/s | v0.2.1, 100MB/s | v0.2.2, 100MB/s |
 |---|---|---|---|---|---|---|---|---|
 | `count(*)` | 0.07s | 0.12s | 0.06s | **0.06s** | 3 / 3 | 0.07s | 0.07s | **0.07s** |
 | `WHERE Symbol = 'AAPL'` | 0.12s | 0.16s | 0.10s | **0.10s** | 20 / 7 | 0.12s | 0.11s | **0.11s** |
@@ -658,13 +658,50 @@ two columns cap each connection at 100MB/s, roughly what one S3 GET delivers:
 | `WHERE Time BETWEEN ...` (most chunks) | 0.35s | 0.62s | 0.35s | **0.34s** | 138 / 179 | 0.43s | 0.59s | 0.44s |
 | all 30 columns hashed | 0.92s | 2.1s | 1.06s | 0.98s | 229 / 322 | 0.98s | 1.09s | 1.02s |
 
-(v0.2.1 and now: best of 3, the same archive written by the current writer; now: two rounds, which agreed within
-0.01s except the full scan, 0.975-0.982s.) The archive fetches 20% fewer bytes than parquet (314MB vs 392MB for the
+(v0.2.1 and v0.2.2: best of 3, the same archive written by the current writer; v0.2.2: two rounds, which agreed within
+0.01s except the full scan, 0.975-0.982s. These read through `read_parquet`; see the native scan of remote archives
+below for what changed after v0.2.2.) The archive fetches 20% fewer bytes than parquet (314MB vs 392MB for the
 full scan) and now fewer requests for every scan; lookups take a few more, smaller ones. A full scan now fetches each
 chunk's frames in a few ranges instead of one request per column (1246 requests before), and a one-column scan no
 longer waits on one connection for 8MiB: the `WHERE Time` scan at 100MB/s per connection went from 0.59s to 0.44s
 (parquet 0.43s). The full scan still takes about 1.05-1.07x parquet's time; most of that is CPU, not waiting: with no
 added latency it took 0.88s vs 0.82s (read locally: 0.81s vs 0.79s).
+
+**Native scan of remote archives** (after v0.2.2). The native scan (see faster numeric column reads) now reads remote
+archives too, and plans its reads from the archive's layout instead of reacting to each read:
+
+- Chunks are described from the footers that come with the archive's index (the head + tail request pair above). A
+  chunk's bundle header, one request, is fetched only if the query's filters leave one of its row groups to read: a
+  lookup fetches the headers of the chunks it reads, not of every chunk.
+- When a scan thread claims a run of row groups, the frames of the next runs are fetched in the background -- per chunk
+  merged into ranges and fetched in parallel parts, as above -- up to 64MiB ahead (two runs per thread, if more; at
+  most 256MiB), and decompressed on the fetch pool: a scan thread usually finds its frames decompressed. Frames of row
+  groups the filters rule out aren't fetched. Frames fetched ahead that a query doesn't use (a `LIMIT`) are dropped when
+  it ends.
+- count / min / max from statistics works on remote archives: the footers are all it needs, so the whole query is the
+  index's requests.
+
+Same server and archive (20ms per request, 4 threads, best of 3); `read_parquet` is the same build with
+`SET openzl_native_scan = false`:
+
+| Query | zstd parquet | `read_parquet` | native | requests (native / `read_parquet`) | zstd parquet, 100MB/s | `read_parquet`, 100MB/s | native, 100MB/s |
+|---|---|---|---|---|---|---|---|
+| `count(*)` | 0.07s | 0.06s | **0.06s** | 3 / 3 | 0.08s | 0.06s | **0.07s** |
+| `WHERE Symbol = 'AAPL'` | 0.12s | 0.10s | **0.10s** | 16 / 16 | 0.12s | 0.11s | **0.11s** |
+| `WHERE Symbol BETWEEN 'MA' AND 'MZ'` | 0.12s | 0.15s | **0.11s** | 22 / 28 | 0.12s | 0.15s | **0.11s** |
+| `sum(Bid_Price)` | 0.29s | 0.26s | **0.17s** | 84 / 100 | 0.30s | 0.27s | **0.18s** |
+| `GROUP BY Exchange` | 0.29s | 0.26s | **0.16s** | 83 / 85 | 0.29s | 0.27s | **0.18s** |
+| `WHERE Time BETWEEN ...` (most chunks) | 0.35s | 0.34s | **0.30s** | 171 / 138 | 0.44s | 0.44s | **0.34s** |
+| all 30 columns hashed | **0.89s** | 0.99s | 1.17s | 240 / 212 | **0.91s** | 1.01s | 1.22s |
+| `min(Bid_Price), max(Symbol), count(Offer_Size)` | 0.32s | 0.27s | **0.06s** | 3 / 133 | 0.35s | 0.29s | **0.07s** |
+
+Hashing all 30 columns is the native scan's slower case locally too (see the string queries table): it decodes 20
+string columns on DuckDB's threads, where `read_parquet` spreads more of the work over other threads. Scans of up to
+about five string columns are faster natively (five: 0.36s vs 0.39s, 8 threads); where a scan of many string columns
+matters, `SET openzl_native_scan = false` reads it as before.
+The native scan's results were checked against `read_parquet` over HTTP with the differential test (about 2,100 queries
+over synthetic and NBBO archives and every container layout, about 1,100 of them on the native scan, 1 and 8 threads:
+no difference), under AddressSanitizer too, and on an archive rewritten between two queries of one session.
 
 **Container version 2** (`CONTAINER_VERSION 2`; `CONTAINER_VERSION 1` writes the earliest layout) keeps each chunk's
 parquet footer uncompressed in the archive and hands its size to DuckDB's parquet reader.
@@ -833,14 +870,14 @@ them larger (34.3MB to 169.5MB for `Bid_Price` and `Sequence_Number` together).
 **Cross-query cache.** `SET openzl_cache_bytes = 4000000000` keeps the most recently used decompressed chunks across queries
 (process-wide, default 0 = off), so repeated queries over the same archives skip decompression.
 
-**Native scan of numeric and string columns** (after v0.2.1; `openzl_native_scan`, default on). Scans of local
-container-version-3 archives no longer go through `read_parquet` when every column they read is one the native scan
+**Native scan of numeric and string columns** (after v0.2.1; `openzl_native_scan`, default on). Scans of
+container-version-3 archives (local, and after v0.2.2 remote: see Remote reads) no longer go through `read_parquet` when every column they read is one the native scan
 takes: an optimizer rule swaps in a scan that decodes the decompressed column frames straight into DuckDB vectors. It
 reads INTEGER, BIGINT, UINTEGER, UBIGINT, FLOAT, DOUBLE, DATE, TIMESTAMP / TIMESTAMPTZ (microseconds), DECIMAL up to 18
 digits, VARCHAR and BLOB, PLAIN or dictionary-encoded, with or without NULLs; `EXPLAIN` shows `OPENZL_NATIVE_SCAN`.
 Anything else (a nested column in the projection or a filter, DECIMAL above 18 digits, SMALLINT / TINYINT, JSON / ENUM
 strings, `filename`, `union_by_name`, Hive partitions, `binary_as_string`, any other `read_parquet` option set away from
-its default, remote archives, ...) stays on `read_parquet` exactly as before, and so does everything with
+its default, ...) stays on `read_parquet` exactly as before, and so does everything with
 `SET openzl_native_scan = false`. What it does that
 the parquet path over an archive doesn't:
 
@@ -851,8 +888,8 @@ the parquet path over an archive doesn't:
   over the chunk's dictionary (as the parquet reader does), so grouping, hashing and joins work per dictionary entry; a
   filter on such a column runs once per dictionary entry instead of once per row. A column chunk that is NULL throughout
   (by its statistics) isn't decompressed at all.
-- *Decompression on DuckDB's threads only*, one frame per column at a time, into reused buffers: `SET threads` is the
-  CPU it takes (the parquet path also decompresses on its read-ahead threads), and it doesn't page-fault in a fresh buffer
+- *Decompression on DuckDB's threads only* (local archives; a remote archive's frames are decompressed on the fetch pool
+  as they arrive), one frame per column at a time, into reused buffers: `SET threads` is the CPU it takes (the parquet path also decompresses on its read-ahead threads), and it doesn't page-fault in a fresh buffer
   per frame.
 - *Filters in the scan, and row groups skipped on statistics.* Pushed-down filters (also the dynamic ones from joins and
   top-N) run on the decoded values with DuckDB's own filter code, so results are exactly those of `read_parquet`; a row
@@ -906,8 +943,9 @@ against `read_parquet`'s 6.5s with 8 threads, whose read-ahead threads put it ah
 cores (24 threads: native 0.41s, `read_parquet` 0.47s).
 
 **count / min / max from statistics** (after v0.2.2; with `openzl_native_scan`). An ungrouped aggregate of only
-`count(*)`, `count(column)`, `min` and `max` over a local archive, with no `WHERE`, is answered from the row-group
-statistics in the chunk footers: nothing is decompressed, and the plan is a one-row constant. DuckDB does this itself
+`count(*)`, `count(column)`, `min` and `max` over an archive, with no `WHERE`, is answered from the row-group
+statistics in the chunk footers: nothing is decompressed, and the plan is a one-row constant. A remote archive's footers
+come with its index (after v0.2.2): 0.06s instead of 0.27s over HTTP at 20ms per request (see Remote reads). DuckDB does this itself
 for a single parquet file, but a chunked archive reads as one parquet file per chunk, and DuckDB 2.0 doesn't use column
 statistics for a multi-file scan. The columns must be ones the native scan reads; `min` / `max` also need statistics the
 writer marked exact in every row group that has a value (DuckDB's writer does), and aren't taken from FLOAT / DOUBLE
@@ -997,11 +1035,11 @@ frames of up to about 1MiB (whole row groups); writes match zstd parquet (at the
 threads, about 2.3s vs 2.2s with 12); scanning a single plain numeric column is up to 1.6x slower with 4 threads (1.2x with
 1; see faster numeric column reads above), unless `DICTIONARY_SIZE_LIMIT 4096` turns on dictionaries for the price columns
 too (archive 14% larger: 353.2MB); full scans match; remote reads
-match or beat parquet's at 20ms per request except full scans (about 1.05x) and a symbol-range lookup (0.15s vs 0.12s; see
-Remote reads); and no engine
-besides DuckDB-with-this-extension reads `.zl`. An ungrouped `min`/`max` over a local chunked archive is answered from
-its statistics (see count / min / max from statistics); over a remote one it scans the column, as DuckDB 2.0 uses only
-row counts, not column statistics, for a multi-file scan (plain parquet split into files scans the same way).
+match or beat parquet's at 20ms per request except a scan of every column (1.17s vs 0.89s, or 0.99s with
+`openzl_native_scan` off; see Remote reads); and no engine
+besides DuckDB-with-this-extension reads `.zl`. An ungrouped `count` / `min` / `max` over a chunked archive, local or
+remote, is answered from its statistics (see count / min / max from statistics); DuckDB 2.0 itself uses only row
+counts, not column statistics, for a multi-file scan (plain parquet split into files scans the column).
 
 ## Storing a DuckLake as OpenZL archives
 
