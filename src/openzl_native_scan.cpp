@@ -44,10 +44,12 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
-#include <map>
 #include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 
@@ -657,8 +659,10 @@ struct NativePrefetchState {
 struct NativeScanGlobal : public GlobalTableFunctionState {
 	vector<NativeUnit> units;
 	std::atomic<idx_t> next {0};
-	// Remote archives: per unit, the frames (minis of its file's chunk) its row groups need -- those statistics don't
-	// rule out, not all NULL -- and the running total of their compressed sizes (unit_bytes[u] for units before u).
+	// Per unit, the frames (minis of its file's chunk) its row groups need -- those statistics don't rule out, not all
+	// NULL -- and the running total of their sizes (unit_bytes[u] for units before u): compressed for a remote archive,
+	// decompressed for a local one. Set when frames are read ahead: always for remote archives, for local ones when
+	// ahead_workers_max > 0.
 	bool remote = false;
 	vector<std::vector<size_t>> unit_frames;
 	vector<uint64_t> unit_bytes;
@@ -666,6 +670,34 @@ struct NativeScanGlobal : public GlobalTableFunctionState {
 	idx_t prefetch_next = 0; // first unit not fetched ahead
 	idx_t claimed_end = 0;   // one past the highest unit claimed
 	uint64_t prefetch_budget = kNativePrefetchBytes;
+	// Local archives: frames of the units after the claimed ones decompressed ahead on the fetch pool's threads, by
+	// (file, mini) -- by at most ahead_workers_max workers at once, some of the physical cores the scan's threads leave
+	// idle (none when they use them all, where the extra threads would only compete with the scan's). Under
+	// prefetch_lock.
+	idx_t ahead_workers_max = 0;
+	idx_t ahead_workers = 0;
+	std::deque<std::pair<idx_t, std::pair<idx_t, uint64_t>>> ahead_queue; // (unit, (file, mini)) to decompress
+	std::map<std::pair<idx_t, uint64_t>, std::shared_ptr<NativeMini>> ahead;
+	std::set<std::pair<idx_t, uint64_t>> in_flight;
+	std::condition_variable ahead_ready;
+	vector<bool> unit_done; // units whose thread has moved on: their frames still here (row groups skipped on dynamic
+	                        // filters, say) are dropped, those still being decompressed discarded
+	void FinishUnit(idx_t u) {
+		std::lock_guard<std::mutex> guard(prefetch_lock);
+		unit_done[u] = true;
+		const idx_t f = units[u].file;
+		for (auto mini : unit_frames[u]) {
+			ahead.erase(std::make_pair(f, static_cast<uint64_t>(mini)));
+		}
+	}
+	// Column file buffers to reuse (a fresh buffer per frame costs page faults), handed back by the scan's threads.
+	vector<std::shared_ptr<NativeMini>> recycled;
+	void Recycle(std::shared_ptr<NativeMini> mini) {
+		std::lock_guard<std::mutex> guard(prefetch_lock);
+		if (recycled.size() < 64) {
+			recycled.push_back(std::move(mini));
+		}
+	}
 	std::shared_ptr<NativePrefetchState> prefetch = std::make_shared<NativePrefetchState>();
 	vector<column_t> column_ids;
 	vector<idx_t> projection_ids; // output columns as indexes into column_ids (all of them if empty)
@@ -677,8 +709,9 @@ struct NativeScanGlobal : public GlobalTableFunctionState {
 	}
 	~NativeScanGlobal() override {
 		// Remote frames fetched ahead for this scan and never used (a LIMIT, row groups skipped on statistics) aren't
-		// kept with the cached layout: fetches not started are called off, those in flight waited for.
-		if (!remote) {
+		// kept with the cached layout: fetches not started are called off, those in flight waited for. (Likewise local
+		// frames being decompressed ahead.)
+		if (!remote && !ahead_workers_max) {
 			return;
 		}
 		prefetch->cancelled = true;
@@ -726,14 +759,19 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	// Drops the column files `keep` doesn't list (all of them when it's null): to `spare` unless something else (the
 	// cache) still holds them. Row groups are decoded whole, and a column's frames cover consecutive row groups, so
 	// a file the next row group doesn't use is done with.
-	void ReleaseMinis(const std::vector<uint64_t> *keep = nullptr) {
+	void ReleaseMinis(NativeScanGlobal &global, const std::vector<uint64_t> *keep = nullptr) {
 		for (auto it = minis.begin(); it != minis.end();) {
 			if (keep && std::find(keep->begin(), keep->end(), it->first) != keep->end()) {
 				++it;
 				continue;
 			}
-			if (it->second.use_count() == 1 && spare.size() < spare_limit) {
-				spare.push_back(std::const_pointer_cast<NativeMini>(std::move(it->second)));
+			if (it->second.use_count() == 1) {
+				auto mini = std::const_pointer_cast<NativeMini>(std::move(it->second));
+				if (spare.size() < spare_limit) {
+					spare.push_back(std::move(mini));
+				} else if (global.ahead_workers_max && !mini->external) {
+					global.Recycle(std::move(mini)); // for the ahead workers
+				}
 			}
 			it = minis.erase(it);
 		}
@@ -905,8 +943,21 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 			}
 		}
 	}
-	if (result->remote) {
-		const uint64_t threads = MaxValue<uint64_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
+	const uint64_t threads = MaxValue<uint64_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
+	bool any_local = false;
+	for (auto &file : result->files) {
+		any_local = any_local || (file.layout && !file.archive->remote);
+	}
+	if (any_local) {
+		// Hardware threads come in pairs per physical core (SMT); without SMT this leaves some cores idle.
+		const uint64_t cores = std::thread::hardware_concurrency() / 2;
+		// Half the idle cores: measured on 12 cores, more workers than that cost more (the scan's threads then decode
+		// frames another core decompressed, out of their caches) than the overlap gains -- as does any worker for a
+		// one-column scan.
+		result->ahead_workers_max = result->column_ids.size() > 1 && cores > threads ? (cores - threads + 1) / 2 : 0;
+	}
+	result->unit_done.assign(result->units.size(), false);
+	if (result->remote || result->ahead_workers_max) {
 		result->unit_frames.resize(result->units.size());
 		result->unit_bytes.assign(result->units.size() + 1, 0);
 		for (idx_t u = 0; u < result->units.size(); u++) {
@@ -914,7 +965,8 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 			auto &file = result->files[unit.file];
 			auto &frames = result->unit_frames[u];
 			uint64_t bytes = 0;
-			if (file.archive->remote) {
+			if (file.layout) {
+				const bool remote = file.archive->remote;
 				auto &layout = *file.layout;
 				for (idx_t rg = unit.rg_begin; rg < unit.rg_end; rg++) {
 					if (RowGroupExcluded(context, bind, *result, file, rg)) {
@@ -923,7 +975,7 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 					auto &group = layout.row_groups[rg];
 					for (auto col : result->column_ids) {
 						auto &column = group.columns[file.leaf_of_column[col]];
-						if (!AllNull(column, group.num_rows) && layout.minis[column.mini].frame_length) {
+						if (!AllNull(column, group.num_rows) && (!remote || layout.minis[column.mini].frame_length)) {
 							frames.push_back(column.mini);
 						}
 					}
@@ -931,7 +983,7 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 				std::sort(frames.begin(), frames.end());
 				frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
 				for (auto mini : frames) {
-					bytes += layout.minis[mini].frame_length;
+					bytes += remote ? layout.minis[mini].frame_length : layout.minis[mini].mini_size;
 				}
 			}
 			result->unit_bytes[u + 1] = result->unit_bytes[u] + bytes;
@@ -942,9 +994,93 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 	return std::move(result);
 }
 
-// Remote: unit `claimed` was claimed. Keeps the frames of the units after the claimed ones on their way, up to
-// global.prefetch_budget of them: fetched in the background -- per chunk in one request plan, adjacent frames in one
-// range, ranges in parallel parts -- and kept compressed by the chunk until the unit's thread decompresses them.
+// Local archives: reads frame `mini_index` of the file's chunk (through `frame`, a scratch buffer) and decompresses
+// it into `mini`, checked against the layout.
+void ReadLocalFrame(const NativeScanGlobal &global, const NativeFile &file, uint64_t mini_index, string &frame,
+                    NativeMini &mini) {
+	auto &layout = file.layout->minis[mini_index];
+	frame.resize(layout.frame_length);
+	if (layout.frame_length) {
+		global.handles.at(file.archive->path)
+		    ->Read(&frame[0], layout.frame_length, file.archive->chunks[file.chunk].offset + layout.frame_offset);
+	}
+	mini.external.reset();
+	try {
+		openzl_bridge::DecompressFrameInto(frame, mini.bytes, file.archive->path);
+	} catch (const openzl_bridge::Error &e) {
+		throw IOException("openzl native scan: %s", e.what());
+	}
+	OpenzlCountDecompressedFrame();
+	if (mini.Length() != layout.mini_size || !openzl_bridge::ParseColumnFile(mini.Data(), mini.Length(), mini.chunks)) {
+		throw IOException("openzl native scan: %s: unreadable column frame", file.archive->path);
+	}
+}
+
+// Local archives: an ahead worker, on a fetch pool thread. Decompresses queued frames into global.ahead until the
+// queue runs dry -- skipping those of units already claimed, whose threads decompress them themselves. Called with
+// global.prefetch_lock held (and global.ahead_workers counting this worker).
+void StartAheadWorker(NativeScanGlobal &global) {
+	auto state = global.prefetch;
+	{
+		std::lock_guard<std::mutex> guard(state->lock);
+		state->outstanding++;
+	}
+	NativeScanGlobal *g = &global;
+	OpenzlSubmitFetch([state, g]() {
+		// (The scan's global state outlives this: its destructor waits for every task.)
+		string frame;
+		while (true) {
+			idx_t unit;
+			std::pair<idx_t, uint64_t> key;
+			std::shared_ptr<NativeMini> mini;
+			{
+				std::lock_guard<std::mutex> guard(g->prefetch_lock);
+				auto &queue = g->ahead_queue;
+				const idx_t claimed = g->next.load();
+				while (!queue.empty() && (queue.front().first < claimed || g->ahead.count(queue.front().second) ||
+				                          g->in_flight.count(queue.front().second))) {
+					queue.pop_front();
+				}
+				if (state->cancelled || queue.empty()) {
+					g->ahead_workers--;
+					break;
+				}
+				unit = queue.front().first;
+				key = queue.front().second;
+				queue.pop_front();
+				g->in_flight.insert(key);
+				if (!g->recycled.empty()) {
+					mini = std::move(g->recycled.back());
+					g->recycled.pop_back();
+				}
+			}
+			bool ok = true;
+			try {
+				if (!mini) {
+					mini = std::make_shared<NativeMini>();
+				}
+				ReadLocalFrame(*g, g->files[key.first], key.second, frame, *mini);
+			} catch (...) {
+				ok = false; // the unit's thread reads the frame itself (and reports the error)
+			}
+			std::lock_guard<std::mutex> guard(g->prefetch_lock);
+			g->in_flight.erase(key);
+			if (ok && !g->unit_done[unit]) {
+				g->ahead[key] = std::move(mini);
+			}
+			g->ahead_ready.notify_all();
+		}
+		std::lock_guard<std::mutex> guard(state->lock);
+		if (--state->outstanding == 0) {
+			state->done.notify_all();
+		}
+	});
+}
+
+// Unit `claimed` was claimed. Keeps the frames of the units after the claimed ones on their way, up to
+// global.prefetch_budget of them. Remote: fetched in the background -- per chunk in one request plan, adjacent frames
+// in one range, ranges in parallel parts -- and decompressed by the chunk, where the unit's thread takes them. Local
+// (when global.ahead_workers_max > 0): queued for the ahead workers, which decompress them into global.ahead.
 void PrefetchUnits(NativeScanGlobal &global, idx_t claimed) {
 	struct Fetch {
 		std::shared_ptr<OpenzlChunkData> chunk;
@@ -962,14 +1098,23 @@ void PrefetchUnits(NativeScanGlobal &global, idx_t claimed) {
 			return;
 		}
 		const bool cache = OpenzlCacheEnabled();
+		bool progressed = false;
 		while (global.prefetch_next < n &&
-		       (fetches.empty() || global.unit_bytes[global.prefetch_next + 1] - base <= global.prefetch_budget)) {
+		       (!progressed || global.unit_bytes[global.prefetch_next + 1] - base <= global.prefetch_budget)) {
 			const idx_t u = global.prefetch_next++;
+			progressed = true;
 			auto &frames = global.unit_frames[u];
 			if (frames.empty()) {
 				continue;
 			}
-			auto &file = global.files[global.units[u].file];
+			const idx_t f = global.units[u].file;
+			auto &file = global.files[f];
+			if (!file.archive->remote) {
+				for (auto mini : frames) {
+					global.ahead_queue.emplace_back(u, std::make_pair(f, static_cast<uint64_t>(mini)));
+				}
+				continue;
+			}
 			auto &chunk = file.archive->chunk_data[file.chunk];
 			if (fetches.empty() || fetches.back().chunk != chunk) {
 				fetches.push_back(Fetch {chunk, {}});
@@ -986,6 +1131,10 @@ void PrefetchUnits(NativeScanGlobal &global, idx_t claimed) {
 				}
 				fetches.back().frames.emplace_back(u, mini);
 			}
+		}
+		while (global.ahead_workers < global.ahead_workers_max && !global.ahead_queue.empty()) {
+			global.ahead_workers++;
+			StartAheadWorker(global);
 		}
 	}
 	for (auto &fetch : fetches) {
@@ -1051,7 +1200,6 @@ unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &contex
 
 std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, NativeScanLocal &local,
                                                  const NativeFile &file, uint64_t mini_index) {
-	auto &chunk = file.archive->chunks[file.chunk];
 	auto &frame = file.layout->minis[mini_index];
 	std::shared_ptr<NativeMini> mini;
 	if (!local.spare.empty()) {
@@ -1065,17 +1213,24 @@ std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, Nativ
 		// Fetched (with the other frames LoadMinis asked for) and decompressed by the file system.
 		mini->external = file.archive->chunk_data[file.chunk]->TakeColumn(mini_index);
 	} else {
-		local.frame.resize(frame.frame_length);
-		if (frame.frame_length) {
-			global.handles.at(file.archive->path)
-			    ->Read(&local.frame[0], frame.frame_length, chunk.offset + frame.frame_offset);
+		if (global.ahead_workers_max) {
+			// Decompressed ahead (or under way: wait for it rather than do it twice)?
+			const auto key = std::make_pair(static_cast<idx_t>(&file - global.files.data()), mini_index);
+			std::unique_lock<std::mutex> guard(global.prefetch_lock);
+			global.ahead_ready.wait(guard, [&]() { return !global.in_flight.count(key); });
+			auto it = global.ahead.find(key);
+			if (it != global.ahead.end()) {
+				auto ready = std::move(it->second);
+				global.ahead.erase(it);
+				guard.unlock();
+				if (local.spare.size() < local.spare_limit) {
+					local.spare.push_back(std::move(mini));
+				}
+				return ready;
+			}
 		}
-		try {
-			openzl_bridge::DecompressFrameInto(local.frame, mini->bytes, file.archive->path);
-		} catch (const openzl_bridge::Error &e) {
-			throw IOException("openzl native scan: %s", e.what());
-		}
-		OpenzlCountDecompressedFrame();
+		ReadLocalFrame(global, file, mini_index, local.frame, *mini);
+		return mini;
 	}
 	if (mini->Length() != frame.mini_size ||
 	    !openzl_bridge::ParseColumnFile(mini->Data(), mini->Length(), mini->chunks)) {
@@ -1095,7 +1250,7 @@ void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFil
 			local.wanted.push_back(layout.mini);
 		}
 	}
-	local.ReleaseMinis(&local.wanted);
+	local.ReleaseMinis(global, &local.wanted);
 	// The frames this row group still needs: from the cross-query cache, or else read.
 	auto cache_key = [&](uint64_t mini_index) {
 		return file.archive->key + "\n" + std::to_string(file.chunk) + "\n" + std::to_string(mini_index);
@@ -1278,14 +1433,17 @@ bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, Native
 				return true;
 			}
 		}
-		local.ReleaseMinis();
+		local.ReleaseMinis(global);
+		if (global.ahead_workers_max && local.unit < global.units.size()) {
+			global.FinishUnit(local.unit);
+		}
 		local.unit = global.next.fetch_add(1);
 		if (local.unit >= global.units.size()) {
 			local.unit = global.units.size(); // past the end: the batch index of the empty tail
 			return false;
 		}
 		local.rg = global.units[local.unit].rg_begin;
-		if (global.remote) {
+		if (global.remote || global.ahead_workers_max) {
 			PrefetchUnits(global, local.unit);
 		}
 	}
