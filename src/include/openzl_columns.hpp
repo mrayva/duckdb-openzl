@@ -136,20 +136,6 @@ struct ColumnFileChunk {
 };
 bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk> &out);
 
-// Decodes one uncompressed column chunk of a flat leaf of fixed-width values (`width` bytes: INT32, INT64, FLOAT,
-// DOUBLE) -- PLAIN or dictionary-encoded (PLAIN dictionary), V1 or V2 data pages -- into values[0..rows * width):
-// row i's value at i * width, zero for a NULL. `valid` stays empty when no row is NULL, else gets one byte per row
-// (1 = has a value). `optional`: the leaf is OPTIONAL (has definition levels). False with `error` set for anything
-// else.
-bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
-                           std::vector<uint8_t> &valid, std::string &error);
-// With `indexes` (rows entries), a chunk whose data pages are all dictionary-encoded comes back as
-// `dictionary_encoded`: indexes[i] into `dictionary` (plain values, width bytes each; its entry count for a NULL), and
-// `values` untouched.
-bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
-                           uint32_t *indexes, std::string &dictionary, bool &dictionary_encoded,
-                           std::vector<uint8_t> &valid, std::string &error);
-
 // A BYTE_ARRAY value inside a decoded buffer: 16 bytes (also with 32-bit pointers, as on wasm), so a caller can turn
 // an array of them into its own 16-byte string type in place. {nullptr, 0} for a NULL.
 struct alignas(8) ByteArrayRef {
@@ -158,15 +144,84 @@ struct alignas(8) ByteArrayRef {
 	uint32_t unused = 0;
 };
 static_assert(sizeof(ByteArrayRef) == 16, "ByteArrayRef is 16 bytes");
-// The same for a flat BYTE_ARRAY leaf: values[i] refers into `chunk` (which must outlive them). `validate`, if given,
-// checks each distinct value (each dictionary entry once, each plain value) and fails the decode on false.
-// With `indexes` (rows entries), a chunk whose data pages are all dictionary-encoded comes back as
-// `dictionary_encoded`: indexes[i] into `dictionary` (dictionary.size() for a NULL) and `values` untouched; otherwise
-// as references in `values`.
-bool DecodeByteArrayChunk(const char *chunk, size_t size, uint64_t rows, bool optional, ByteArrayRef *values,
-                          uint32_t *indexes, bool (*validate)(const char *, size_t),
-                          std::vector<ByteArrayRef> &dictionary, bool &dictionary_encoded, std::vector<uint8_t> &valid,
-                          std::string &error);
+
+// An RLE / bit-packed hybrid run sequence read a few values at a time (Parquet's definition levels and dictionary
+// indexes), resuming where the last read stopped.
+class HybridReader {
+public:
+	void Init(const uint8_t *begin, const uint8_t *end, uint32_t bit_width);
+	// The next `count` values into out[0..count); false if the bytes run out or are malformed.
+	bool Next(uint64_t count, uint32_t *out);
+
+private:
+	const uint8_t *p = nullptr, *end = nullptr;
+	uint32_t bit_width = 0;
+	uint64_t rle_left = 0; // values left in the current RLE run
+	uint32_t rle_value = 0;
+	const uint8_t *groups = nullptr; // the current bit-packed run's next group
+	uint64_t groups_left = 0;
+	uint32_t buffered[8];
+	uint32_t buffered_pos = 8; // values of a group unpacked but not yet returned: buffered[buffered_pos..8)
+};
+
+// Reads one uncompressed column chunk of a flat leaf -- fixed-width values (`width` 4 or 8: INT32, INT64, FLOAT,
+// DOUBLE) or BYTE_ARRAY (`width` 0) -- PLAIN or dictionary-encoded (PLAIN dictionary), V1 or V2 data pages, a
+// vector's worth of rows at a time. Open reads the page headers and the dictionary; Read and Skip then go through the
+// rows in order. BYTE_ARRAY references point into `chunk`, which must outlive them; `validate`, if given, checks each
+// distinct value (each dictionary entry once, each plain value read) and fails on false. False with `error` set for
+// anything else (malformed pages, an index out of range, ...).
+class ColumnChunkReader {
+public:
+	bool Open(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional,
+	          bool (*validate)(const char *, size_t), std::string &error);
+	// A dictionary page, and every data page dictionary-encoded: Read gives dictionary indexes.
+	bool DictionaryEncoded() const {
+		return dictionary_encoded;
+	}
+	uint64_t DictionaryCount() const {
+		return dictionary_count;
+	}
+	const std::string &FixedDictionary() const { // fixed width: DictionaryCount() values, `width` bytes each
+		return fixed_dictionary;
+	}
+	const std::vector<ByteArrayRef> &ByteDictionary() const { // BYTE_ARRAY
+		return byte_dictionary;
+	}
+	// The next `count` rows. DictionaryEncoded(): out is uint32_t indexes, DictionaryCount() for a NULL. Otherwise
+	// values: fixed width, `width` bytes per row, zero for a NULL; BYTE_ARRAY, a ByteArrayRef per row, {} for a NULL.
+	// valid[k] = 0 for a NULL row, 1 otherwise; `any_null` tells whether any row was NULL.
+	bool Read(uint64_t count, void *out, uint8_t *valid, bool &any_null, std::string &error);
+	// Moves past `count` rows (checked as Read checks them).
+	bool Skip(uint64_t count, std::string &error);
+
+private:
+	struct Page {
+		int64_t encoding;
+		uint64_t num_values;
+		const uint8_t *def_begin, *def_end; // definition levels (OPTIONAL only)
+		const uint8_t *values_begin, *values_end;
+		bool dictionary_before; // a dictionary page came before it
+	};
+	bool StartPage(std::string &error);
+	size_t width = 0;
+	bool optional = false;
+	bool (*validate)(const char *, size_t) = nullptr;
+	std::vector<Page> pages;
+	size_t next_page = 0;
+	uint64_t page_left = 0; // rows of the current page not yet read
+	bool page_dictionary = false;
+	bool page_bit_width_read = false; // a dictionary page's index bit width (its first value byte) read
+	const uint8_t *plain = nullptr;   // a plain page's next value
+	HybridReader levels, indexes;
+	bool dictionary_encoded = false;
+	bool has_dictionary = false;
+	uint64_t dictionary_count = 0;
+	std::string fixed_dictionary;
+	std::vector<ByteArrayRef> byte_dictionary;
+	std::vector<uint32_t> level_buffer, index_buffer; // per Read: levels, non-NULL rows' indexes
+	std::vector<char> skip_buffer;
+	std::vector<uint8_t> skip_valid;
+};
 
 // Reads a bundle's header and raw pieces with two range reads (offsets relative to the bundle). Throws Error.
 BundleIndex ReadBundleIndex(uint64_t bundle_length, const std::function<std::string(uint64_t, uint64_t)> &read,

@@ -495,106 +495,6 @@ inline void Unpack8(const uint8_t *in, uint32_t bit_width, uint32_t *out) {
 	}
 }
 
-// Reads an RLE / bit-packed hybrid run sequence of `count` values of `bit_width` bits into out[0..count). False if
-// the bytes run out or are malformed.
-bool DecodeHybrid(const uint8_t *&p, const uint8_t *end, uint32_t bit_width, uint64_t count, uint32_t *out) {
-	if (bit_width > 32) {
-		return false;
-	}
-	const uint32_t value_bytes = (bit_width + 7) / 8;
-	uint64_t done = 0;
-	while (done < count) {
-		uint64_t header = 0;
-		int shift = 0;
-		while (true) {
-			if (p >= end || shift > 56) {
-				return false;
-			}
-			const uint8_t b = *p++;
-			header |= static_cast<uint64_t>(b & 0x7F) << shift;
-			if (!(b & 0x80)) {
-				break;
-			}
-			shift += 7;
-		}
-		if (header & 1) {
-			// Bit-packed: groups of 8 values, bit_width bytes per group.
-			const uint64_t groups = header >> 1;
-			if (bit_width && groups > static_cast<uint64_t>(end - p) / bit_width) {
-				return false;
-			}
-			const uint8_t *g = p;
-			for (uint64_t grp = 0; grp < groups && done < count; grp++, g += bit_width) {
-				uint32_t tmp[8];
-				uint32_t *dst = done + 8 <= count ? out + done : tmp;
-				if (static_cast<uint64_t>(end - g) >= bit_width + 8) {
-					Unpack8(g, bit_width, dst);
-				} else {
-					uint8_t pad[48] = {0};
-					memcpy(pad, g, bit_width);
-					Unpack8(pad, bit_width, dst);
-				}
-				if (dst == tmp) {
-					memcpy(out + done, tmp, (count - done) * sizeof(uint32_t));
-					done = count;
-				} else {
-					done += 8;
-				}
-			}
-			p += groups * bit_width;
-		} else {
-			const uint64_t run = header >> 1;
-			if (static_cast<uint64_t>(end - p) < value_bytes) {
-				return false;
-			}
-			uint32_t v = 0;
-			for (uint32_t b = 0; b < value_bytes; b++) {
-				v |= static_cast<uint32_t>(p[b]) << (8 * b);
-			}
-			p += value_bytes;
-			const uint64_t n = std::min<uint64_t>(run, count - done);
-			std::fill(out + done, out + done + n, v);
-			done += n;
-		}
-	}
-	return true;
-}
-
-// dst[k] = dict[idx[k]] for the rows with a value (levels[k] != 0, or all when levels is null), zero for the rest.
-// False if an index is out of range.
-template <class T>
-bool GatherDictionary(const char *dict_bytes, uint64_t dict_count, const uint32_t *idx, const uint32_t *levels,
-                      uint64_t num_values, char *dst_bytes, std::vector<uint8_t> &valid, uint64_t row) {
-	const T *dict = reinterpret_cast<const T *>(dict_bytes);
-	T *dst = reinterpret_cast<T *>(dst_bytes);
-	if (!levels) {
-		if (dict_count == 0) {
-			return num_values == 0;
-		}
-		uint32_t bad = 0;
-		for (uint64_t k = 0; k < num_values; k++) {
-			const uint32_t i = idx[k];
-			bad |= i >= dict_count;
-			dst[k] = dict[i < dict_count ? i : 0];
-		}
-		return !bad;
-	}
-	uint64_t next = 0;
-	for (uint64_t k = 0; k < num_values; k++) {
-		if (!levels[k]) {
-			dst[k] = T();
-			valid[row + k] = 0;
-			continue;
-		}
-		const uint32_t i = idx[next++];
-		if (i >= dict_count) {
-			return false;
-		}
-		dst[k] = dict[i];
-	}
-	return true;
-}
-
 bool StatsOf(TValue &md, ColumnChunkStats &out) {
 	auto stats = md.Field(12);
 	if (!stats) {
@@ -759,45 +659,127 @@ bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk>
 	return true;
 }
 
-namespace {
-// A per-thread scratch array of uint32_t, kept between calls: a page's levels or indices (a row group's worth, often
-// megabytes) neither zero-filled nor given back to the heap each time.
-class ScratchU32 {
-public:
-	uint32_t *Get(uint64_t n) {
-		if (n > capacity) {
-			data.reset(new uint32_t[n]);
-			capacity = n;
-		}
-		return data.get();
+void HybridReader::Init(const uint8_t *begin, const uint8_t *end_p, uint32_t bit_width_p) {
+	p = begin;
+	end = end_p;
+	bit_width = bit_width_p;
+	rle_left = 0;
+	groups = nullptr;
+	groups_left = 0;
+	buffered_pos = 8;
+}
+
+bool HybridReader::Next(uint64_t count, uint32_t *out) {
+	if (bit_width > 32) {
+		return false;
 	}
+	uint64_t done = 0;
+	while (done < count) {
+		if (buffered_pos < 8) {
+			const uint64_t n = std::min<uint64_t>(8 - buffered_pos, count - done);
+			memcpy(out + done, buffered + buffered_pos, n * sizeof(uint32_t));
+			buffered_pos += static_cast<uint32_t>(n);
+			done += n;
+			continue;
+		}
+		if (rle_left) {
+			const uint64_t n = std::min<uint64_t>(rle_left, count - done);
+			std::fill(out + done, out + done + n, rle_value);
+			rle_left -= n;
+			done += n;
+			continue;
+		}
+		if (groups_left) {
+			// Whole groups straight into `out`, then a last partial one through `buffered`.
+			while (groups_left && count - done >= 8) {
+				if (static_cast<uint64_t>(end - groups) >= bit_width + 8) {
+					Unpack8(groups, bit_width, out + done);
+				} else {
+					uint8_t pad[48] = {0};
+					memcpy(pad, groups, bit_width);
+					Unpack8(pad, bit_width, out + done);
+				}
+				groups += bit_width;
+				groups_left--;
+				done += 8;
+			}
+			if (groups_left && done < count) {
+				if (static_cast<uint64_t>(end - groups) >= bit_width + 8) {
+					Unpack8(groups, bit_width, buffered);
+				} else {
+					uint8_t pad[48] = {0};
+					memcpy(pad, groups, bit_width);
+					Unpack8(pad, bit_width, buffered);
+				}
+				groups += bit_width;
+				groups_left--;
+				buffered_pos = 0;
+			}
+			continue;
+		}
+		// The next run's header.
+		uint64_t header = 0;
+		int shift = 0;
+		while (true) {
+			if (p >= end || shift > 56) {
+				return false;
+			}
+			const uint8_t b = *p++;
+			header |= static_cast<uint64_t>(b & 0x7F) << shift;
+			if (!(b & 0x80)) {
+				break;
+			}
+			shift += 7;
+		}
+		if (header & 1) {
+			const uint64_t n = header >> 1;
+			if (bit_width && n > static_cast<uint64_t>(end - p) / bit_width) {
+				return false;
+			}
+			groups = p;
+			groups_left = n;
+			p += n * bit_width;
+		} else {
+			const uint32_t value_bytes = (bit_width + 7) / 8;
+			if (static_cast<uint64_t>(end - p) < value_bytes) {
+				return false;
+			}
+			uint32_t v = 0;
+			for (uint32_t b = 0; b < value_bytes; b++) {
+				v |= static_cast<uint32_t>(p[b]) << (8 * b);
+			}
+			p += value_bytes;
+			rle_value = v;
+			rle_left = header >> 1;
+		}
+	}
+	return true;
+}
 
-private:
-	std::unique_ptr<uint32_t[]> data;
-	uint64_t capacity = 0;
-};
-
-// Walks the pages of one uncompressed column chunk of a flat leaf (dictionary page, V1 / V2 data pages; definition
-// levels for an OPTIONAL leaf) and hands the values to `values`:
-//   bool Dictionary(const uint8_t *data, const uint8_t *end, uint64_t count, std::string &error)
-//   bool Plain(const uint8_t *data, const uint8_t *end, uint64_t row, uint64_t num_values, const uint32_t *levels,
-//              std::vector<uint8_t> &valid, std::string &error)       -- levels null: no NULL in the page
-//   bool HasDictionary() const
-//   bool Gather(const uint32_t *indexes, const uint32_t *levels, uint64_t row, uint64_t num_values,
-//               std::vector<uint8_t> &valid, std::string &error)
-// Plain and Gather mark NULL rows in `valid` (allocated here, one byte per row, when the chunk has a NULL).
-template <class Values>
-bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool optional, Values &values,
-                      std::vector<uint8_t> &valid, std::string &error) {
-	valid.clear();
-	const uint8_t *p = reinterpret_cast<const uint8_t *>(chunk);
-	const uint8_t *chunk_end = p + size;
-	uint64_t row = 0;
-	static thread_local ScratchU32 level_scratch, index_scratch;
+bool ColumnChunkReader::Open(const char *chunk, size_t size, uint64_t rows, size_t width_p, bool optional_p,
+                             bool (*validate_p)(const char *, size_t), std::string &error) {
+	width = width_p;
+	optional = optional_p;
+	validate = validate_p;
+	pages.clear();
+	next_page = 0;
+	page_left = 0;
+	has_dictionary = false;
+	dictionary_count = 0;
+	fixed_dictionary.clear();
+	byte_dictionary.clear();
+	if (width != 0 && width != 4 && width != 8) {
+		error = "unsupported value width";
+		return false;
+	}
 	auto fail = [&](const char *why) {
 		error = why;
 		return false;
 	};
+	const uint8_t *p = reinterpret_cast<const uint8_t *>(chunk);
+	const uint8_t *chunk_end = p + size;
+	uint64_t row = 0;
+	bool all_dictionary = true;
 	while (row < rows) {
 		if (p >= chunk_end) {
 			return fail("column chunk ends before its rows");
@@ -826,14 +808,44 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 			if (!nv || nv->i < 0 || (enc && enc->i != ENC_PLAIN && enc->i != ENC_PLAIN_DICTIONARY)) {
 				return fail("unsupported dictionary page");
 			}
-			if (!values.Dictionary(data, page_end, static_cast<uint64_t>(nv->i), error)) {
-				return false;
+			const uint64_t count = static_cast<uint64_t>(nv->i);
+			if (width) {
+				if (static_cast<uint64_t>(page_end - data) / width < count) {
+					return fail("short dictionary page");
+				}
+				fixed_dictionary.assign(reinterpret_cast<const char *>(data), count * width);
+			} else {
+				if (static_cast<uint64_t>(page_end - data) / 4 < count) {
+					return fail("short dictionary page");
+				}
+				byte_dictionary.resize(count);
+				const uint8_t *q = data;
+				for (uint64_t k = 0; k < count; k++) {
+					if (page_end - q < 4) {
+						return fail("short plain values");
+					}
+					uint32_t length;
+					memcpy(&length, q, 4);
+					q += 4;
+					if (static_cast<uint64_t>(page_end - q) < length) {
+						return fail("short plain values");
+					}
+					const char *bytes = reinterpret_cast<const char *>(q);
+					if (validate && !validate(bytes, length)) {
+						return fail("invalid UTF-8 in a string column");
+					}
+					byte_dictionary[k].data = bytes;
+					byte_dictionary[k].length = length;
+					q += length;
+				}
 			}
+			dictionary_count = count;
+			has_dictionary = true;
 			continue;
 		}
-		uint64_t num_values;
-		int64_t encoding;
-		const uint8_t *def_begin = nullptr, *def_end = nullptr, *values_begin;
+		Page page;
+		page.def_begin = page.def_end = nullptr;
+		page.dictionary_before = has_dictionary;
 		if (type->i == ph::DATA_PAGE) {
 			auto dh = header.Field(ph::DATA_PAGE_HEADER);
 			auto nv = dh ? dh->Field(dph::NUM_VALUES) : nullptr;
@@ -841,9 +853,9 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 			if (!nv || nv->i < 0 || !enc) {
 				return fail("malformed data page header");
 			}
-			num_values = static_cast<uint64_t>(nv->i);
-			encoding = enc->i;
-			values_begin = data;
+			page.num_values = static_cast<uint64_t>(nv->i);
+			page.encoding = enc->i;
+			page.values_begin = data;
 			if (optional) {
 				if (page_end - data < 4) {
 					return fail("short definition levels");
@@ -853,9 +865,9 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 				if (static_cast<uint64_t>(page_end - data - 4) < def_len) {
 					return fail("short definition levels");
 				}
-				def_begin = data + 4;
-				def_end = def_begin + def_len;
-				values_begin = def_end;
+				page.def_begin = data + 4;
+				page.def_end = page.def_begin + def_len;
+				page.values_begin = page.def_end;
 			}
 		} else if (type->i == ph::DATA_PAGE_V2) {
 			auto dh = header.Field(ph::DATA_PAGE_HEADER_V2);
@@ -867,312 +879,213 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 			if (!nv || nv->i < 0 || !enc || !dl || dl->i < 0 || (rl && rl->i != 0) || (nr && nr->i != nv->i)) {
 				return fail("unsupported V2 data page");
 			}
-			// is_compressed defaults to true, but the archive's column chunks are uncompressed (codec checked by the
-			// caller): the flag carries no meaning then.
-			num_values = static_cast<uint64_t>(nv->i);
-			encoding = enc->i;
+			page.num_values = static_cast<uint64_t>(nv->i);
+			page.encoding = enc->i;
 			if (static_cast<uint64_t>(page_end - data) < static_cast<uint64_t>(dl->i)) {
 				return fail("short definition levels");
 			}
 			if (optional) {
-				def_begin = data;
-				def_end = data + dl->i;
+				page.def_begin = data;
+				page.def_end = data + dl->i;
 			} else if (dl->i != 0) {
 				return fail("definition levels in a required column");
 			}
-			values_begin = data + dl->i;
+			page.values_begin = data + dl->i;
 		} else {
 			return fail("unsupported page type");
 		}
-		if (num_values > rows - row) {
+		page.values_end = page_end;
+		if (page.num_values > rows - row) {
 			return fail("page has more values than its row group");
 		}
-		// Definition levels (max level 1): which rows have values.
-		uint64_t non_null = num_values;
+		if (page.encoding != ENC_PLAIN && page.encoding != ENC_RLE_DICTIONARY &&
+		    page.encoding != ENC_PLAIN_DICTIONARY) {
+			return fail("unsupported value encoding");
+		}
+		all_dictionary = all_dictionary && page.encoding != ENC_PLAIN;
+		row += page.num_values;
+		pages.push_back(page);
+	}
+	dictionary_encoded = has_dictionary && all_dictionary;
+	return true;
+}
+
+bool ColumnChunkReader::StartPage(std::string &error) {
+	while (next_page < pages.size() && pages[next_page].num_values == 0) {
+		next_page++;
+	}
+	if (next_page >= pages.size()) {
+		error = "column chunk ends before its rows";
+		return false;
+	}
+	auto &page = pages[next_page++];
+	page_left = page.num_values;
+	if (optional) {
+		levels.Init(page.def_begin, page.def_end, 1);
+	}
+	page_dictionary = page.encoding != ENC_PLAIN;
+	page_bit_width_read = false;
+	plain = page.values_begin;
+	return true;
+}
+
+bool ColumnChunkReader::Read(uint64_t count, void *out_p, uint8_t *valid, bool &any_null, std::string &error) {
+	auto fail = [&](const char *why) {
+		error = why;
+		return false;
+	};
+	any_null = false;
+	char *out = static_cast<char *>(out_p);
+	const size_t out_width = dictionary_encoded ? sizeof(uint32_t) : width ? width : sizeof(ByteArrayRef);
+	if (level_buffer.size() < count) {
+		level_buffer.resize(count);
+		index_buffer.resize(count);
+	}
+	uint64_t done = 0;
+	while (done < count) {
+		if (!page_left && !StartPage(error)) {
+			return false;
+		}
+		const Page &page = pages[next_page - 1];
+		const uint64_t m = std::min<uint64_t>(page_left, count - done);
+		char *dst = out + done * out_width;
+		uint8_t *v = valid + done;
+		// Definition levels: which of the m rows have values.
+		uint64_t non_null = m;
 		const uint32_t *lv = nullptr;
 		if (optional) {
-			uint32_t *levels = level_scratch.Get(num_values);
-			const uint8_t *q = def_begin;
-			if (!DecodeHybrid(q, def_end, 1, num_values, levels)) {
+			uint32_t *levels_out = level_buffer.data();
+			if (!levels.Next(m, levels_out)) {
 				return fail("malformed definition levels");
 			}
 			non_null = 0;
-			for (uint64_t k = 0; k < num_values; k++) {
-				non_null += levels[k] != 0;
+			for (uint64_t k = 0; k < m; k++) {
+				const uint8_t has = levels_out[k] != 0;
+				v[k] = has;
+				non_null += has;
 			}
-			if (non_null != num_values) {
-				if (valid.empty()) {
-					valid.assign(rows, 1);
-				}
-				lv = levels;
-			}
-		}
-		if (encoding == ENC_PLAIN) {
-			if (!values.Plain(values_begin, page_end, row, num_values, lv, valid, error)) {
-				return false;
-			}
-		} else if (encoding == ENC_RLE_DICTIONARY || encoding == ENC_PLAIN_DICTIONARY) {
-			if (!values.HasDictionary() && non_null > 0) {
-				return fail("dictionary-encoded page without a dictionary");
-			}
-			const uint8_t *q = values_begin;
-			if (q >= page_end && non_null > 0) {
-				return fail("short dictionary indices");
-			}
-			const uint32_t bit_width = non_null > 0 ? *q++ : 0;
-			uint32_t *indices = index_scratch.Get(non_null);
-			if (non_null > 0 && !DecodeHybrid(q, page_end, bit_width, non_null, indices)) {
-				return fail("malformed dictionary indices");
-			}
-			if (!values.Gather(indices, lv, row, num_values, valid, error)) {
-				return false;
+			if (non_null != m) {
+				any_null = true;
+				lv = levels_out;
 			}
 		} else {
-			return fail("unsupported value encoding");
+			memset(v, 1, m);
 		}
-		row += num_values;
-	}
-	return true;
-}
-
-// Index mode: out[row + k] = the row's dictionary index, `count` (the NULL slot) for a NULL.
-bool GatherIndexes(const uint32_t *idx, const uint32_t *levels, uint64_t row, uint64_t num_values,
-                   std::vector<uint8_t> &valid, uint32_t count, uint32_t *out, std::string &error) {
-	uint32_t *dst = out + row;
-	uint64_t next = 0;
-	uint32_t bad = 0;
-	for (uint64_t k = 0; k < num_values; k++) {
-		if (levels && !levels[k]) {
-			dst[k] = count;
-			valid[row + k] = 0;
-			continue;
-		}
-		const uint32_t i = idx[next++];
-		bad |= i >= count;
-		dst[k] = i;
-	}
-	if (bad) {
-		error = "dictionary index out of range";
-		return false;
-	}
-	return true;
-}
-
-// Fixed-width values (`width` bytes each, plain-encoded) into values[row * width].
-struct FixedWidthValues {
-	size_t width;
-	char *values;
-	std::string &dictionary;
-	uint64_t dictionary_count = 0;
-	// Index mode, as ByteArrayValues.
-	uint32_t *indexes = nullptr;
-
-	void MaterializeIndexes(uint64_t rows, const std::vector<uint8_t> &valid) {
-		for (uint64_t r = 0; r < rows; r++) {
-			const bool is_null = !valid.empty() && !valid[r];
-			if (is_null) {
-				memset(values + r * width, 0, width);
+		if (page_dictionary) {
+			if (!page.dictionary_before && non_null > 0) {
+				return fail("dictionary-encoded page without a dictionary");
+			}
+			uint32_t *idx = index_buffer.data();
+			if (non_null > 0) {
+				if (!page_bit_width_read) {
+					if (plain >= page.values_end) {
+						return fail("short dictionary indices");
+					}
+					indexes.Init(plain + 1, page.values_end, *plain);
+					page_bit_width_read = true;
+				}
+				if (!indexes.Next(non_null, idx)) {
+					return fail("malformed dictionary indices");
+				}
+				uint32_t bad = 0;
+				for (uint64_t k = 0; k < non_null; k++) {
+					bad |= idx[k] >= dictionary_count;
+				}
+				if (bad) {
+					return fail("dictionary index out of range");
+				}
+			}
+			if (dictionary_encoded) {
+				uint32_t *d = reinterpret_cast<uint32_t *>(dst);
+				const uint32_t null_slot = static_cast<uint32_t>(dictionary_count);
+				if (!lv) {
+					memcpy(d, idx, m * sizeof(uint32_t));
+				} else {
+					for (uint64_t k = 0, next = 0; k < m; k++) {
+						d[k] = lv[k] ? idx[next++] : null_slot;
+					}
+				}
+			} else if (width) {
+				const char *dict = fixed_dictionary.data();
+				for (uint64_t k = 0, next = 0; k < m; k++) {
+					if (lv && !lv[k]) {
+						memset(dst + k * width, 0, width);
+					} else {
+						memcpy(dst + k * width, dict + static_cast<uint64_t>(idx[next++]) * width, width);
+					}
+				}
 			} else {
-				memcpy(values + r * width, dictionary.data() + static_cast<uint64_t>(indexes[r]) * width, width);
+				auto d = reinterpret_cast<ByteArrayRef *>(dst);
+				for (uint64_t k = 0, next = 0; k < m; k++) {
+					d[k] = (lv && !lv[k]) ? ByteArrayRef() : byte_dictionary[idx[next++]];
+				}
 			}
-		}
-		indexes = nullptr;
-	}
-
-	bool has_dictionary = false;
-	bool Dictionary(const uint8_t *data, const uint8_t *end, uint64_t count, std::string &error) {
-		if (static_cast<uint64_t>(end - data) / width < count) {
-			error = "short dictionary page";
-			return false;
-		}
-		dictionary.assign(reinterpret_cast<const char *>(data), count * width);
-		dictionary_count = count;
-		has_dictionary = true;
-		return true;
-	}
-	bool HasDictionary() const {
-		return has_dictionary;
-	}
-	bool Plain(const uint8_t *data, const uint8_t *end, uint64_t row, uint64_t num_values, const uint32_t *levels,
-	           std::vector<uint8_t> &valid, std::string &error) {
-		if (indexes) {
-			MaterializeIndexes(row, valid);
-		}
-		char *dst = values + row * width;
-		uint64_t non_null = num_values;
-		if (levels) {
-			non_null = 0;
-			for (uint64_t k = 0; k < num_values; k++) {
-				non_null += levels[k] != 0;
+		} else if (width) {
+			if (static_cast<uint64_t>(page.values_end - plain) / width < non_null) {
+				return fail("short plain values");
 			}
-		}
-		if (static_cast<uint64_t>(end - data) / width < non_null) {
-			error = "short plain values";
-			return false;
-		}
-		if (!levels) {
-			memcpy(dst, data, non_null * width);
-			return true;
-		}
-		const char *src = reinterpret_cast<const char *>(data);
-		for (uint64_t k = 0; k < num_values; k++) {
-			if (levels[k]) {
-				memcpy(dst + k * width, src, width);
-				src += width;
+			if (!lv) {
+				memcpy(dst, plain, non_null * width);
+				plain += non_null * width;
 			} else {
-				memset(dst + k * width, 0, width);
-				valid[row + k] = 0;
+				for (uint64_t k = 0; k < m; k++) {
+					if (lv[k]) {
+						memcpy(dst + k * width, plain, width);
+						plain += width;
+					} else {
+						memset(dst + k * width, 0, width);
+					}
+				}
 			}
-		}
-		return true;
-	}
-	bool Gather(const uint32_t *idx, const uint32_t *levels, uint64_t row, uint64_t num_values,
-	            std::vector<uint8_t> &valid, std::string &error) {
-		if (indexes) {
-			return GatherIndexes(idx, levels, row, num_values, valid, static_cast<uint32_t>(dictionary_count), indexes,
-			                     error);
-		}
-		const uint32_t *indexes = idx;
-		char *dst = values + row * width;
-		const bool ok = width == 4   ? GatherDictionary<uint32_t>(dictionary.data(), dictionary_count, indexes, levels,
-                                                                num_values, dst, valid, row)
-		                : width == 8 ? GatherDictionary<uint64_t>(dictionary.data(), dictionary_count, indexes, levels,
-		                                                          num_values, dst, valid, row)
-		                             : false;
-		if (!ok) {
-			error = "dictionary index out of range";
-		}
-		return ok;
-	}
-};
-
-// Variable-length values (BYTE_ARRAY: a 4-byte length, then the bytes) as references into the chunk.
-struct ByteArrayValues {
-	ByteArrayRef *out;
-	bool (*validate)(const char *, size_t);
-	std::vector<ByteArrayRef> &dictionary;
-	// Index mode (indexes not null): dictionary-encoded pages give indexes[row] (dictionary.size() for a NULL) instead
-	// of references, until a page that isn't dictionary-encoded turns it off.
-	uint32_t *indexes;
-	bool has_dictionary = false;
-
-	// Leaves index mode: rows [0, rows) become references.
-	void MaterializeIndexes(uint64_t rows, const std::vector<uint8_t> &valid) {
-		for (uint64_t r = 0; r < rows; r++) {
-			const bool is_null = !valid.empty() && !valid[r];
-			out[r] = is_null ? ByteArrayRef() : dictionary[indexes[r]];
-		}
-		indexes = nullptr;
-	}
-
-	// Reads `count` length-prefixed values from [data, end) into dst (NULL rows per `levels` get {nullptr, 0}).
-	bool ReadPlain(const uint8_t *data, const uint8_t *end, uint64_t count, const uint32_t *levels, ByteArrayRef *dst,
-	               std::vector<uint8_t> *valid, uint64_t row, std::string &error) {
-		const uint8_t *q = data;
-		for (uint64_t k = 0; k < count; k++) {
-			if (levels && !levels[k]) {
-				dst[k] = ByteArrayRef();
-				(*valid)[row + k] = 0;
-				continue;
+		} else {
+			auto d = reinterpret_cast<ByteArrayRef *>(dst);
+			const uint8_t *q = plain;
+			const uint8_t *end = page.values_end;
+			for (uint64_t k = 0; k < m; k++) {
+				if (lv && !lv[k]) {
+					d[k] = ByteArrayRef();
+					continue;
+				}
+				if (end - q < 4) {
+					return fail("short plain values");
+				}
+				uint32_t length;
+				memcpy(&length, q, 4);
+				q += 4;
+				if (static_cast<uint64_t>(end - q) < length) {
+					return fail("short plain values");
+				}
+				const char *bytes = reinterpret_cast<const char *>(q);
+				if (validate && !validate(bytes, length)) {
+					return fail("invalid UTF-8 in a string column");
+				}
+				d[k].data = bytes;
+				d[k].length = length;
+				d[k].unused = 0;
+				q += length;
 			}
-			if (end - q < 4) {
-				error = "short plain values";
-				return false;
-			}
-			uint32_t length;
-			memcpy(&length, q, 4);
-			q += 4;
-			if (static_cast<uint64_t>(end - q) < length) {
-				error = "short plain values";
-				return false;
-			}
-			const char *bytes = reinterpret_cast<const char *>(q);
-			if (validate && !validate(bytes, length)) {
-				error = "invalid UTF-8 in a string column";
-				return false;
-			}
-			dst[k].data = bytes;
-			dst[k].length = length;
-			q += length;
+			plain = q;
 		}
-		return true;
-	}
-	bool Dictionary(const uint8_t *data, const uint8_t *end, uint64_t count, std::string &error) {
-		if (static_cast<uint64_t>(end - data) / 4 < count) {
-			error = "short dictionary page";
-			return false;
-		}
-		dictionary.resize(count);
-		has_dictionary = true;
-		return ReadPlain(data, end, count, nullptr, dictionary.data(), nullptr, 0, error);
-	}
-	bool HasDictionary() const {
-		return has_dictionary;
-	}
-	bool Plain(const uint8_t *data, const uint8_t *end, uint64_t row, uint64_t num_values, const uint32_t *levels,
-	           std::vector<uint8_t> &valid, std::string &error) {
-		if (indexes) {
-			MaterializeIndexes(row, valid);
-		}
-		return ReadPlain(data, end, num_values, levels, out + row, &valid, row, error);
-	}
-	bool Gather(const uint32_t *idx, const uint32_t *levels, uint64_t row, uint64_t num_values,
-	            std::vector<uint8_t> &valid, std::string &error) {
-		if (indexes) {
-			return GatherIndexes(idx, levels, row, num_values, valid, static_cast<uint32_t>(dictionary.size()), indexes,
-			                     error);
-		}
-		if (!GatherDictionary<ByteArrayRef>(reinterpret_cast<const char *>(dictionary.data()), dictionary.size(), idx,
-		                                    levels, num_values, reinterpret_cast<char *>(out + row), valid, row)) {
-			error = "dictionary index out of range";
-			return false;
-		}
-		return true;
-	}
-};
-} // namespace
-
-bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
-                           std::vector<uint8_t> &valid, std::string &error) {
-	std::string dictionary;
-	bool dictionary_encoded;
-	return DecodeFixedWidthChunk(chunk, size, rows, width, optional, values, nullptr, dictionary, dictionary_encoded,
-	                             valid, error);
-}
-
-bool DecodeFixedWidthChunk(const char *chunk, size_t size, uint64_t rows, size_t width, bool optional, char *values,
-                           uint32_t *indexes, std::string &dictionary, bool &dictionary_encoded,
-                           std::vector<uint8_t> &valid, std::string &error) {
-	dictionary_encoded = false;
-	dictionary.clear();
-	if (width != 4 && width != 8) {
-		error = "unsupported value width";
-		return false;
-	}
-	FixedWidthValues decoder {width, values, dictionary, 0, indexes};
-	if (!DecodeChunkPages(chunk, size, rows, optional, decoder, valid, error)) {
-		return false;
-	}
-	dictionary_encoded = decoder.indexes != nullptr && decoder.has_dictionary;
-	if (decoder.indexes && !decoder.has_dictionary) {
-		decoder.MaterializeIndexes(rows, valid); // all-NULL "dictionary" pages without a dictionary
+		page_left -= m;
+		done += m;
 	}
 	return true;
 }
 
-bool DecodeByteArrayChunk(const char *chunk, size_t size, uint64_t rows, bool optional, ByteArrayRef *values,
-                          uint32_t *indexes, bool (*validate)(const char *, size_t),
-                          std::vector<ByteArrayRef> &dictionary, bool &dictionary_encoded, std::vector<uint8_t> &valid,
-                          std::string &error) {
-	dictionary.clear();
-	ByteArrayValues decoder {values, validate, dictionary, indexes, false};
-	if (!DecodeChunkPages(chunk, size, rows, optional, decoder, valid, error)) {
-		return false;
+bool ColumnChunkReader::Skip(uint64_t count, std::string &error) {
+	constexpr uint64_t kStep = 2048;
+	const size_t out_width = dictionary_encoded ? sizeof(uint32_t) : width ? width : sizeof(ByteArrayRef);
+	if (skip_buffer.size() < kStep * out_width) {
+		skip_buffer.resize(kStep * out_width);
+		skip_valid.resize(kStep);
 	}
-	dictionary_encoded = decoder.indexes != nullptr && decoder.has_dictionary;
-	if (decoder.indexes && !decoder.has_dictionary) {
-		// No dictionary page: only all-NULL pages were "dictionary-encoded"; give every row its (NULL) reference.
-		decoder.MaterializeIndexes(rows, valid);
+	while (count) {
+		const uint64_t n = std::min(count, kStep);
+		bool any_null;
+		if (!Read(n, skip_buffer.data(), skip_valid.data(), any_null, error)) {
+			return false;
+		}
+		count -= n;
 	}
 	return true;
 }
