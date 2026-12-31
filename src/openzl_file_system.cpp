@@ -388,17 +388,27 @@ public:
 		return *pool;
 	}
 	// Runs work(i) for i in [0, n): the calling thread takes part, the pool's threads take the rest. Rethrows the
-	// first exception once every item has finished.
+	// first exception once every item has finished. The caller runs only this batch's items, never another's: those
+	// may be remote reads (a scan's prefetch, say), and a scan thread that took one would wait out its round trip.
 	void Run(size_t n, const std::function<void(size_t)> &work) {
 		struct Batch {
 			std::mutex lock;
 			std::condition_variable done;
+			size_t total;
 			size_t pending;
+			std::atomic<size_t> next {0};
 			std::exception_ptr error;
 		};
 		auto batch = std::make_shared<Batch>();
+		batch->total = n;
 		batch->pending = n;
-		auto run_one = [batch, &work](size_t i) {
+		// Claims and runs the batch's next item; false once none is left. `work` is only touched for a claimed item,
+		// and Run returns only once every item has finished, so a pool thread that comes later leaves it alone.
+		auto run_next = [batch, &work]() {
+			const size_t i = batch->next.fetch_add(1);
+			if (i >= batch->total) {
+				return false;
+			}
 			std::exception_ptr error;
 			try {
 				work(i);
@@ -412,29 +422,16 @@ public:
 			if (--batch->pending == 0) {
 				batch->done.notify_all();
 			}
+			return true;
 		};
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			for (size_t i = 1; i < n; i++) {
-				queue.emplace_back([run_one, i]() { run_one(i); });
+				queue.emplace_back([run_next]() { run_next(); });
 			}
 		}
 		wake.notify_all();
-		if (n > 0) {
-			run_one(0);
-		}
-		// Help with queued items (ours or another batch's) rather than only waiting.
-		while (true) {
-			std::function<void()> task;
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				if (queue.empty()) {
-					break;
-				}
-				task = std::move(queue.front());
-				queue.pop_front();
-			}
-			task();
+		while (run_next()) {
 		}
 		std::unique_lock<std::mutex> guard(batch->lock);
 		batch->done.wait(guard, [&]() { return batch->pending == 0; });
