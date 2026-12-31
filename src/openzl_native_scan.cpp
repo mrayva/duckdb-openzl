@@ -17,6 +17,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/execution/partition_info.hpp"
@@ -45,7 +46,9 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace duckdb {
@@ -59,22 +62,45 @@ constexpr const char *kNativeScanSetting = "openzl_native_scan";
 
 struct NativeChunk {
 	uint64_t offset = 0; // the chunk's frame in the archive
+	// Local archives: the whole layout. Remote archives: described from the stored footer (no frames; see framed).
 	openzl_bridge::ChunkLayout layout;
 	uint64_t num_rows = 0;
+	string footer; // remote: the stored footer `layout` was described from
 };
 
 struct NativeArchive {
 	string path;
 	string key; // path, size and mtime
 	vector<NativeChunk> chunks;
+	// Remote archives: the file system's state of each chunk (its open source, bundle index and read-ahead), through
+	// which column frames are fetched -- merged into ranges, in parallel parts, with the next chunk prefetched -- the
+	// way the parquet reader's reads of the archive are.
+	bool remote = false;
+	vector<std::shared_ptr<OpenzlChunkData>> chunk_data;
+	// Remote archives: a chunk's whole layout (with its frames, from its bundle index -- the chunk's header, a request
+	// of its own) is read only once a scan reads the chunk (FrameChunks): a query whose filters rule most chunks out
+	// on their statistics fetches only the others' headers. Unframable: not a column bundle (read whole by the file
+	// system), or its bundle index and stored footer disagree.
+	mutable std::mutex framing_lock;
+	mutable vector<shared_ptr<const openzl_bridge::ChunkLayout>> framed;
+	mutable vector<char> unframable;
 };
 
 // A decompressed column frame (a single-leaf parquet file) and its column chunks, one per row group.
 struct NativeMini {
-	openzl_bridge::Bytes bytes;
+	openzl_bridge::Bytes bytes; // decompressed here (local archives)
+	// or by the file system (remote archives)
+	std::shared_ptr<const openzl_bridge::Bytes> external;
 	std::vector<openzl_bridge::ColumnFileChunk> chunks;
+	const char *Data() const {
+		return external ? external->data.get() : bytes.data.get();
+	}
+	size_t Length() const {
+		return external ? external->size : bytes.size;
+	}
 	uint64_t Size() const {
-		return bytes.capacity + chunks.size() * sizeof(openzl_bridge::ColumnFileChunk);
+		return (external ? external->capacity : bytes.capacity) +
+		       chunks.size() * sizeof(openzl_bridge::ColumnFileChunk);
 	}
 };
 
@@ -97,6 +123,194 @@ std::map<string, shared_ptr<const NativeArchive>> &ArchiveLayouts() {
 	// Never destroyed, like the file system's caches (see openzl_file_system.cpp).
 	static auto *cache = new std::map<string, shared_ptr<const NativeArchive>>();
 	return *cache;
+}
+
+// "openzl://<archive>#chunk=<n>" -> archive and chunk number.
+bool SplitChunkPath(const string &path, string &archive, idx_t &chunk) {
+	const string scheme = "openzl://";
+	if (!StringUtil::StartsWith(path, scheme)) {
+		return false;
+	}
+	const auto hash = path.rfind("#chunk=");
+	if (hash == string::npos || hash + 7 >= path.size()) {
+		return false;
+	}
+	chunk = 0;
+	for (idx_t i = hash + 7; i < path.size(); i++) {
+		if (!StringUtil::CharacterIsDigit(path[i])) {
+			return false;
+		}
+		chunk = chunk * 10 + static_cast<idx_t>(path[i] - '0');
+	}
+	archive = path.substr(scheme.size(), hash - scheme.size());
+	return true;
+}
+
+// Keeps `archive` as the layout of its path's current version; older versions of the path are dropped (a remote
+// one holds open file handles).
+shared_ptr<const NativeArchive> CacheNativeArchive(shared_ptr<NativeArchive> archive) {
+	std::lock_guard<std::mutex> guard(ArchiveLayoutLock());
+	auto &layouts = ArchiveLayouts();
+	for (auto it = layouts.begin(); it != layouts.end();) {
+		it = it->second->path == archive->path && it->first != archive->key ? layouts.erase(it) : std::next(it);
+	}
+	if (layouts.size() >= 256) {
+		layouts.clear();
+	}
+	auto &entry = layouts[archive->key];
+	entry = std::move(archive);
+	return entry;
+}
+
+// Runs work(i) for i in [0, n) on up to 16 threads: remote reads, each a round trip, overlap.
+void ParallelFor(idx_t n, const std::function<void(idx_t)> &work) {
+	std::atomic<idx_t> next {0};
+	auto run = [&]() {
+		for (idx_t i = next++; i < n; i = next++) {
+			work(i);
+		}
+	};
+	vector<std::thread> threads;
+	for (idx_t w = 1; w < MinValue<idx_t>(n, 16); w++) {
+		threads.emplace_back(run);
+	}
+	run();
+	for (auto &thread : threads) {
+		thread.join();
+	}
+}
+
+// Remote chunk `c`'s whole layout, from its bundle index (probing the chunk, which reads its header unless the file
+// system's header prefetch has), or nullptr if it can't be read natively. `footer` (if not empty) must be the footer
+// in the bundle.
+shared_ptr<openzl_bridge::ChunkLayout> ReadFramedLayout(OpenzlChunkData &data, const string &footer) {
+	try {
+		if (!data.IsBundle()) {
+			return nullptr;
+		}
+		auto &index = data.GetBundleIndex();
+		if (index.raw.empty()) {
+			return nullptr;
+		}
+		const string bundle_footer = openzl_bridge::ParquetFooter("PAR1" + index.raw.back().bytes);
+		auto layout = make_shared_ptr<openzl_bridge::ChunkLayout>();
+		if (bundle_footer.empty() || (!footer.empty() && bundle_footer != footer) ||
+		    !openzl_bridge::DescribeBundleChunk(index, bundle_footer, *layout)) {
+			return nullptr;
+		}
+		return layout;
+	} catch (std::exception &) {
+		return nullptr;
+	}
+}
+
+// The chunk's whole layout: local archives always have it; remote ones once FrameChunks read it (else nullptr).
+const openzl_bridge::ChunkLayout *FramedLayout(const NativeArchive &archive, idx_t chunk) {
+	if (!archive.remote) {
+		return &archive.chunks[chunk].layout;
+	}
+	std::lock_guard<std::mutex> guard(archive.framing_lock);
+	return archive.framed[chunk].get();
+}
+
+// Reads the whole layouts of these chunks of a remote archive (in parallel) if not yet read. False if one can't be read
+// natively.
+bool FrameChunks(const NativeArchive &archive, vector<idx_t> chunks) {
+	if (!archive.remote) {
+		return true;
+	}
+	std::sort(chunks.begin(), chunks.end());
+	chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
+	vector<idx_t> todo;
+	{
+		std::lock_guard<std::mutex> guard(archive.framing_lock);
+		for (auto c : chunks) {
+			if (archive.unframable[c]) {
+				return false;
+			}
+			if (!archive.framed[c]) {
+				todo.push_back(c);
+			}
+		}
+	}
+	std::atomic<bool> ok {true};
+	ParallelFor(todo.size(), [&](idx_t i) {
+		const idx_t c = todo[i];
+		auto layout = ReadFramedLayout(*archive.chunk_data[c], archive.chunks[c].footer);
+		std::lock_guard<std::mutex> guard(archive.framing_lock);
+		if (layout) {
+			archive.framed[c] = std::move(layout);
+		} else {
+			archive.unframable[c] = 1;
+			ok = false;
+		}
+	});
+	return ok;
+}
+
+// A remote archive's layout, from the file system's state of each chunk: its container index comes from the file
+// system's cache (one parallel head + tail fetch for the archive), which holds every chunk's stored footer too. The
+// chunks are described from those; their frames are read later, for the chunks a scan reads (FrameChunks).
+bool DescribeRemoteArchive(FileSystem &fs, NativeArchive &archive) {
+	vector<OpenFileInfo> chunk_files;
+	try {
+		chunk_files = fs.Glob("openzl://" + archive.path);
+	} catch (std::exception &) {
+		return false;
+	}
+	const idx_t n = chunk_files.size();
+	if (n == 0) {
+		return false;
+	}
+	archive.chunks.resize(n);
+	archive.chunk_data.resize(n);
+	archive.framed.resize(n);
+	archive.unframable.assign(n, 0);
+	std::atomic<bool> failed {false};
+	ParallelFor(n, [&](idx_t i) {
+		if (failed) {
+			return;
+		}
+		try {
+			string chunk_archive;
+			idx_t chunk_number;
+			if (!SplitChunkPath(chunk_files[i].path, chunk_archive, chunk_number) || chunk_number != i) {
+				failed = true;
+				return;
+			}
+			auto handle = fs.OpenFile(chunk_files[i].path, FileFlags::FILE_FLAGS_READ);
+			auto openzl_handle = dynamic_cast<OpenzlFileHandle *>(handle.get());
+			if (!openzl_handle || !openzl_handle->chunk) {
+				failed = true;
+				return;
+			}
+			auto data = openzl_handle->chunk;
+			auto &chunk = archive.chunks[i];
+			chunk.offset = data->frame_offset;
+			chunk.footer = data->footer.empty() ? string() : openzl_bridge::ParquetFooter("PAR1" + data->footer);
+			if (chunk.footer.empty()) {
+				// No stored footer (an older container): the chunk's bundle has it, so read its whole layout now.
+				auto layout = ReadFramedLayout(*data, string());
+				if (!layout) {
+					failed = true;
+					return;
+				}
+				chunk.layout = *layout;
+				archive.framed[i] = std::move(layout);
+			} else if (!openzl_bridge::DescribeChunkFooter(chunk.footer, chunk.layout)) {
+				failed = true;
+				return;
+			}
+			for (auto &group : chunk.layout.row_groups) {
+				chunk.num_rows += group.num_rows;
+			}
+			archive.chunk_data[i] = std::move(data);
+		} catch (std::exception &) {
+			failed = true;
+		}
+	});
+	archive.remote = true;
+	return !failed;
 }
 
 // The archive's layout, or nullptr if it isn't a chunked archive of column bundles (or can't be read).
@@ -128,6 +342,13 @@ shared_ptr<const NativeArchive> GetNativeArchive(ClientContext &context, const s
 	auto archive = make_shared_ptr<NativeArchive>();
 	archive->path = path;
 	archive->key = key;
+	if (FileSystem::IsRemoteFile(path)) {
+		handle.reset();
+		if (!DescribeRemoteArchive(fs, *archive)) {
+			return nullptr;
+		}
+		return CacheNativeArchive(std::move(archive));
+	}
 	try {
 		std::vector<openzl_bridge::ChunkRange> ranges;
 		if (!openzl_bridge::ReadContainerIndex(size, read, ranges, path)) {
@@ -156,10 +377,7 @@ shared_ptr<const NativeArchive> GetNativeArchive(ClientContext &context, const s
 	} catch (std::exception &) {
 		return nullptr;
 	}
-	std::lock_guard<std::mutex> guard(ArchiveLayoutLock());
-	auto &entry = ArchiveLayouts()[key];
-	entry = std::move(archive);
-	return entry;
+	return CacheNativeArchive(std::move(archive));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -226,6 +444,20 @@ bool NativeChunkSupported(const openzl_bridge::ColumnChunkLayout &chunk) {
 }
 
 bool ValidUtf8(const char *data, size_t length) {
+	// ASCII (no byte with the high bit set) is valid UTF-8: check 8 bytes at a time, and analyze only the rest.
+	size_t i = 0;
+	uint64_t high = 0;
+	for (; i + 8 <= length; i += 8) {
+		uint64_t word;
+		memcpy(&word, data + i, 8);
+		high |= word;
+	}
+	for (; i < length; i++) {
+		high |= static_cast<uint8_t>(data[i]);
+	}
+	if (!(high & 0x8080808080808080ULL)) {
+		return true;
+	}
 	return Utf8Proc::Analyze(data, length) != UnicodeType::INVALID;
 }
 
@@ -374,6 +606,8 @@ struct NativeFile {
 	shared_ptr<const NativeArchive> archive;
 	idx_t chunk = 0;
 	vector<idx_t> leaf_of_column; // per scan column (bind column index): its leaf, or DConstants::INVALID_INDEX
+	// Scan state only: the chunk's whole layout (kept alive by `archive`), or null if the filters rule it out.
+	const openzl_bridge::ChunkLayout *layout = nullptr;
 };
 
 struct NativeScanBindData : public TableFunctionData {
@@ -406,16 +640,57 @@ struct NativeUnit {
 	idx_t rg_begin, rg_end;
 };
 
+// Remote archives: column frames fetched ahead of the units that need them (see PrefetchUnits).
+// Most compressed bytes fetched (or in flight) for units no thread has claimed yet: kNativePrefetchBytes, or two units
+// per scan thread if more (every thread then finds its next unit fetched), up to kNativePrefetchMaxBytes. On a range
+// server with 20ms per request, fetching each unit's frames when a thread claimed it cost a round trip per chunk.
+constexpr uint64_t kNativePrefetchBytes = 64ULL << 20;
+constexpr uint64_t kNativePrefetchMaxBytes = 256ULL << 20;
+
+struct NativePrefetchState {
+	std::mutex lock;
+	std::condition_variable done;
+	idx_t outstanding = 0; // submitted fetches not finished
+	std::atomic<bool> cancelled {false};
+};
+
 struct NativeScanGlobal : public GlobalTableFunctionState {
 	vector<NativeUnit> units;
 	std::atomic<idx_t> next {0};
+	// Remote archives: per unit, the frames (minis of its file's chunk) its row groups need -- those statistics don't
+	// rule out, not all NULL -- and the running total of their compressed sizes (unit_bytes[u] for units before u).
+	bool remote = false;
+	vector<std::vector<size_t>> unit_frames;
+	vector<uint64_t> unit_bytes;
+	std::mutex prefetch_lock;
+	idx_t prefetch_next = 0; // first unit not fetched ahead
+	idx_t claimed_end = 0;   // one past the highest unit claimed
+	uint64_t prefetch_budget = kNativePrefetchBytes;
+	std::shared_ptr<NativePrefetchState> prefetch = std::make_shared<NativePrefetchState>();
 	vector<column_t> column_ids;
 	vector<idx_t> projection_ids; // output columns as indexes into column_ids (all of them if empty)
 	optional_ptr<TableFilterSet> filters;
 	vector<NativeFile> files;                         // the bind data's, re-checked against the archives
-	std::map<string, unique_ptr<FileHandle>> handles; // per archive path, opened for parallel access
+	std::map<string, unique_ptr<FileHandle>> handles; // per local archive path, opened for parallel access
 	idx_t MaxThreads() const override {
 		return MaxValue<idx_t>(1, units.size());
+	}
+	~NativeScanGlobal() override {
+		// Remote frames fetched ahead for this scan and never used (a LIMIT, row groups skipped on statistics) aren't
+		// kept with the cached layout: fetches not started are called off, those in flight waited for.
+		if (!remote) {
+			return;
+		}
+		prefetch->cancelled = true;
+		{
+			std::unique_lock<std::mutex> guard(prefetch->lock);
+			prefetch->done.wait(guard, [&]() { return prefetch->outstanding == 0; });
+		}
+		for (auto &file : files) {
+			if (file.archive->remote && file.layout) {
+				file.archive->chunk_data[file.chunk]->DropReadAhead();
+			}
+		}
 	}
 };
 
@@ -482,16 +757,22 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	string frame;
 };
 
-// Statistics rule out the row group for some filter.
-bool RowGroupExcluded(ClientContext &context, const NativeScanBindData &bind, const NativeScanGlobal &global,
+// The row group's statistics say every row of this column chunk is NULL.
+bool AllNull(const openzl_bridge::ColumnChunkLayout &layout, uint64_t rows) {
+	return layout.stats.has_null_count && rows > 0 && static_cast<uint64_t>(layout.stats.null_count) == rows;
+}
+
+// Statistics rule out the row group for some filter (filters keyed by position in column_ids).
+bool RowGroupExcluded(ClientContext &context, const NativeScanBindData &bind,
+                      optional_ptr<const TableFilterSet> filters, const vector<column_t> &column_ids,
                       const NativeFile &file, idx_t rg) {
-	if (!global.filters || !global.filters->HasFilters()) {
+	if (!filters || !filters->HasFilters()) {
 		return false;
 	}
 	auto &group = file.archive->chunks[file.chunk].layout.row_groups[rg];
-	for (auto &entry : *global.filters) {
+	for (auto &entry : *filters) {
 		const idx_t p = entry.GetIndex().GetIndex();
-		const column_t col = global.column_ids[p];
+		const column_t col = column_ids[p];
 		const idx_t leaf = file.leaf_of_column[col];
 		auto stats = NativeStats(group.columns[leaf].stats, bind.types[col], bind.widths[col], group.num_rows);
 		if (!stats) {
@@ -501,6 +782,23 @@ bool RowGroupExcluded(ClientContext &context, const NativeScanBindData &bind, co
 		const auto result = filter.CheckStatistics(context, *stats);
 		if (result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
 		    result == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool RowGroupExcluded(ClientContext &context, const NativeScanBindData &bind, const NativeScanGlobal &global,
+                      const NativeFile &file, idx_t rg) {
+	return RowGroupExcluded(context, bind, global.filters.get(), global.column_ids, file, rg);
+}
+
+// Some row group of the file's chunk may pass the filters.
+bool ChunkMayMatch(ClientContext &context, const NativeScanBindData &bind, optional_ptr<const TableFilterSet> filters,
+                   const vector<column_t> &column_ids, const NativeFile &file) {
+	auto &groups = file.archive->chunks[file.chunk].layout.row_groups;
+	for (idx_t rg = 0; rg < groups.size(); rg++) {
+		if (!RowGroupExcluded(context, bind, filters, column_ids, file, rg)) {
 			return true;
 		}
 	}
@@ -548,15 +846,45 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 		}
 		file.archive = archive;
 	}
+	// The chunks some row group of which may pass the filters, with their whole layouts (a remote chunk's read now if
+	// the bind hasn't).
+	std::map<const NativeArchive *, vector<idx_t>> to_frame;
+	vector<bool> may_match(result->files.size());
+	for (idx_t f = 0; f < result->files.size(); f++) {
+		auto &file = result->files[f];
+		may_match[f] = ChunkMayMatch(context, bind, result->filters.get(), result->column_ids, file);
+		if (may_match[f]) {
+			to_frame[file.archive.get()].push_back(file.chunk);
+		}
+	}
+	for (auto &entry : to_frame) {
+		if (!FrameChunks(*entry.first, entry.second)) {
+			throw IOException(
+			    "openzl native scan: %s has a chunk the native scan can't read; SET %s = false to read it "
+			    "with read_parquet",
+			    entry.first->path, kNativeScanSetting);
+		}
+	}
+	for (idx_t f = 0; f < result->files.size(); f++) {
+		auto &file = result->files[f];
+		file.layout = may_match[f] ? FramedLayout(*file.archive, file.chunk) : nullptr;
+		if (may_match[f] && !file.layout) {
+			throw InternalException("openzl native scan: chunk layout missing");
+		}
+		result->remote = result->remote || (file.layout && file.archive->remote);
+	}
 	auto &fs = FileSystem::GetFileSystem(context);
 	for (idx_t f = 0; f < result->files.size(); f++) {
 		auto &file = result->files[f];
+		if (!file.layout) {
+			continue; // the filters rule out every row group
+		}
 		auto &path = file.archive->path;
-		if (!result->handles.count(path)) {
+		if (!file.archive->remote && !result->handles.count(path)) {
 			result->handles[path] =
 			    fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
 		}
-		auto &groups = file.archive->chunks[file.chunk].layout.row_groups;
+		auto &groups = file.layout->row_groups;
 		idx_t begin = 0;
 		for (idx_t rg = 1; rg <= groups.size(); rg++) {
 			bool boundary = rg == groups.size();
@@ -577,7 +905,123 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 			}
 		}
 	}
+	if (result->remote) {
+		const uint64_t threads = MaxValue<uint64_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
+		result->unit_frames.resize(result->units.size());
+		result->unit_bytes.assign(result->units.size() + 1, 0);
+		for (idx_t u = 0; u < result->units.size(); u++) {
+			auto &unit = result->units[u];
+			auto &file = result->files[unit.file];
+			auto &frames = result->unit_frames[u];
+			uint64_t bytes = 0;
+			if (file.archive->remote) {
+				auto &layout = *file.layout;
+				for (idx_t rg = unit.rg_begin; rg < unit.rg_end; rg++) {
+					if (RowGroupExcluded(context, bind, *result, file, rg)) {
+						continue;
+					}
+					auto &group = layout.row_groups[rg];
+					for (auto col : result->column_ids) {
+						auto &column = group.columns[file.leaf_of_column[col]];
+						if (!AllNull(column, group.num_rows) && layout.minis[column.mini].frame_length) {
+							frames.push_back(column.mini);
+						}
+					}
+				}
+				std::sort(frames.begin(), frames.end());
+				frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+				for (auto mini : frames) {
+					bytes += layout.minis[mini].frame_length;
+				}
+			}
+			result->unit_bytes[u + 1] = result->unit_bytes[u] + bytes;
+			result->prefetch_budget = MaxValue(result->prefetch_budget, 2 * bytes * threads);
+		}
+		result->prefetch_budget = MinValue(result->prefetch_budget, kNativePrefetchMaxBytes);
+	}
 	return std::move(result);
+}
+
+// Remote: unit `claimed` was claimed. Keeps the frames of the units after the claimed ones on their way, up to
+// global.prefetch_budget of them: fetched in the background -- per chunk in one request plan, adjacent frames in one
+// range, ranges in parallel parts -- and kept compressed by the chunk until the unit's thread decompresses them.
+void PrefetchUnits(NativeScanGlobal &global, idx_t claimed) {
+	struct Fetch {
+		std::shared_ptr<OpenzlChunkData> chunk;
+		std::vector<std::pair<idx_t, size_t>> frames; // (unit, frame)
+	};
+	std::vector<Fetch> fetches;
+	{
+		std::lock_guard<std::mutex> guard(global.prefetch_lock);
+		const idx_t n = global.units.size();
+		global.claimed_end = MaxValue(global.claimed_end, claimed + 1);
+		global.prefetch_next = MaxValue(global.prefetch_next, global.claimed_end);
+		const uint64_t base = global.unit_bytes[global.claimed_end];
+		// Top up in batches: wait until half the budget has been used.
+		if (global.unit_bytes[global.prefetch_next] - base > global.prefetch_budget / 2) {
+			return;
+		}
+		const bool cache = OpenzlCacheEnabled();
+		while (global.prefetch_next < n &&
+		       (fetches.empty() || global.unit_bytes[global.prefetch_next + 1] - base <= global.prefetch_budget)) {
+			const idx_t u = global.prefetch_next++;
+			auto &frames = global.unit_frames[u];
+			if (frames.empty()) {
+				continue;
+			}
+			auto &file = global.files[global.units[u].file];
+			auto &chunk = file.archive->chunk_data[file.chunk];
+			if (fetches.empty() || fetches.back().chunk != chunk) {
+				fetches.push_back(Fetch {chunk, {}});
+			}
+			for (auto mini : frames) {
+				if (cache) {
+					// Already decompressed in the cross-query cache: nothing to fetch.
+					std::lock_guard<std::mutex> cache_guard(MiniCacheLock());
+					auto it = MiniCache().find(file.archive->key + "\n" + std::to_string(file.chunk) + "\n" +
+					                           std::to_string(mini));
+					if (it != MiniCache().end() && !it->second.expired()) {
+						continue;
+					}
+				}
+				fetches.back().frames.emplace_back(u, mini);
+			}
+		}
+	}
+	for (auto &fetch : fetches) {
+		if (fetch.frames.empty()) {
+			continue;
+		}
+		auto state = global.prefetch;
+		{
+			std::lock_guard<std::mutex> guard(state->lock);
+			state->outstanding++;
+		}
+		auto &next = global.next;
+		OpenzlSubmitFetch([state, fetch, &next]() {
+			// (The scan's global state, and so `next`, outlives this: its destructor waits for every fetch.)
+			std::vector<size_t> frames;
+			const idx_t claimed = next.load();
+			for (auto &frame : fetch.frames) {
+				// A unit claimed meanwhile reads its frames itself (and may already have taken them from the chunk).
+				if (frame.first >= claimed) {
+					frames.push_back(frame.second);
+				}
+			}
+			if (!state->cancelled && !frames.empty()) {
+				try {
+					// Decompressed here too: the pool's threads, not only the scan's, do that work.
+					fetch.chunk->LoadColumns(frames, false, true);
+				} catch (...) {
+					// The unit's own read fetches the frame again (and reports the error).
+				}
+			}
+			std::lock_guard<std::mutex> guard(state->lock);
+			if (--state->outstanding == 0) {
+				state->done.notify_all();
+			}
+		});
+	}
 }
 
 unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
@@ -608,12 +1052,7 @@ unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &contex
 std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, NativeScanLocal &local,
                                                  const NativeFile &file, uint64_t mini_index) {
 	auto &chunk = file.archive->chunks[file.chunk];
-	auto &frame = chunk.layout.minis[mini_index];
-	local.frame.resize(frame.frame_length);
-	if (frame.frame_length) {
-		global.handles.at(file.archive->path)
-		    ->Read(&local.frame[0], frame.frame_length, chunk.offset + frame.frame_offset);
-	}
+	auto &frame = file.layout->minis[mini_index];
 	std::shared_ptr<NativeMini> mini;
 	if (!local.spare.empty()) {
 		mini = std::move(local.spare.back());
@@ -621,29 +1060,33 @@ std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, Nativ
 	} else {
 		mini = std::make_shared<NativeMini>();
 	}
-	try {
-		openzl_bridge::DecompressFrameInto(local.frame, mini->bytes, file.archive->path);
-	} catch (const openzl_bridge::Error &e) {
-		throw IOException("openzl native scan: %s", e.what());
+	mini->external.reset();
+	if (file.archive->remote) {
+		// Fetched (with the other frames LoadMinis asked for) and decompressed by the file system.
+		mini->external = file.archive->chunk_data[file.chunk]->TakeColumn(mini_index);
+	} else {
+		local.frame.resize(frame.frame_length);
+		if (frame.frame_length) {
+			global.handles.at(file.archive->path)
+			    ->Read(&local.frame[0], frame.frame_length, chunk.offset + frame.frame_offset);
+		}
+		try {
+			openzl_bridge::DecompressFrameInto(local.frame, mini->bytes, file.archive->path);
+		} catch (const openzl_bridge::Error &e) {
+			throw IOException("openzl native scan: %s", e.what());
+		}
+		OpenzlCountDecompressedFrame();
 	}
-	OpenzlCountDecompressedFrame();
-	if (mini->bytes.size != frame.mini_size ||
-	    !openzl_bridge::ParseColumnFile(reinterpret_cast<const char *>(mini->bytes.data.get()), mini->bytes.size,
-	                                    mini->chunks)) {
+	if (mini->Length() != frame.mini_size ||
+	    !openzl_bridge::ParseColumnFile(mini->Data(), mini->Length(), mini->chunks)) {
 		throw IOException("openzl native scan: %s: unreadable column frame", file.archive->path);
 	}
 	return mini;
 }
 
-// The row group's statistics say every row of this column chunk is NULL.
-bool AllNull(const openzl_bridge::ColumnChunkLayout &layout, uint64_t rows) {
-	return layout.stats.has_null_count && rows > 0 && static_cast<uint64_t>(layout.stats.null_count) == rows;
-}
-
 // Decompresses (or finds in the cross-query cache) the column files the row group needs that the unit hasn't yet.
 void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFile &file, idx_t rg) {
-	auto &chunk = file.archive->chunks[file.chunk];
-	auto &group = chunk.layout.row_groups[rg];
+	auto &group = file.layout->row_groups[rg];
 	const bool cache = OpenzlCacheEnabled();
 	local.wanted.clear();
 	for (auto col : global.column_ids) {
@@ -653,20 +1096,43 @@ void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFil
 		}
 	}
 	local.ReleaseMinis(&local.wanted);
+	// The frames this row group still needs: from the cross-query cache, or else read.
+	auto cache_key = [&](uint64_t mini_index) {
+		return file.archive->key + "\n" + std::to_string(file.chunk) + "\n" + std::to_string(mini_index);
+	};
+	std::map<uint64_t, std::shared_ptr<const NativeMini>> found;
+	std::vector<size_t> fetch;
+	for (auto mini_index : local.wanted) {
+		if (local.minis.count(mini_index) || found.count(mini_index)) {
+			continue;
+		}
+		std::shared_ptr<const NativeMini> mini;
+		if (cache) {
+			std::lock_guard<std::mutex> guard(MiniCacheLock());
+			auto it = MiniCache().find(cache_key(mini_index));
+			if (it != MiniCache().end()) {
+				mini = it->second.lock();
+			}
+		}
+		if (!mini) {
+			fetch.push_back(mini_index);
+		}
+		found[mini_index] = std::move(mini);
+	}
+	if (file.archive->remote && fetch.size() > 1) {
+		// Remote: every missing frame in one go -- adjacent ones in one range, ranges in parallel parts. No read-ahead:
+		// PrefetchUnits fetches the next units' frames.
+		file.archive->chunk_data[file.chunk]->LoadColumns(fetch, false, true);
+	}
 	for (auto col : global.column_ids) {
 		auto &layout = group.columns[file.leaf_of_column[col]];
 		if (AllNull(layout, group.num_rows) || local.minis.count(layout.mini)) {
 			continue;
 		}
-		std::shared_ptr<const NativeMini> mini;
+		std::shared_ptr<const NativeMini> mini = found[layout.mini];
 		string key;
 		if (cache) {
-			key = file.archive->key + "\n" + std::to_string(file.chunk) + "\n" + std::to_string(layout.mini);
-			std::lock_guard<std::mutex> guard(MiniCacheLock());
-			auto it = MiniCache().find(key);
-			if (it != MiniCache().end()) {
-				mini = it->second.lock();
-			}
+			key = cache_key(layout.mini);
 		}
 		if (!mini) {
 			mini = DecompressMini(global, local, file, layout.mini);
@@ -700,7 +1166,7 @@ void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, Na
                     const NativeFile &file, idx_t rg) {
 	LoadMinis(global, local, file, rg);
 	local.serial++;
-	auto &group = file.archive->chunks[file.chunk].layout.row_groups[rg];
+	auto &group = file.layout->row_groups[rg];
 	for (idx_t p = 0; p < global.column_ids.size(); p++) {
 		const column_t col = global.column_ids[p];
 		auto &layout = group.columns[file.leaf_of_column[col]];
@@ -728,7 +1194,7 @@ void DecodeRowGroup(const NativeScanBindData &bind, NativeScanGlobal &global, Na
 			out.index_capacity = group.num_rows;
 		}
 		string error;
-		const char *chunk_bytes = reinterpret_cast<const char *>(mini.bytes.data.get()) + cf.offset;
+		const char *chunk_bytes = mini.Data() + cf.offset;
 		const auto &type = bind.types[col];
 		const bool is_string = type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB;
 		bool dictionary_encoded = false;
@@ -806,7 +1272,7 @@ bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, Native
 					continue;
 				}
 				DecodeRowGroup(bind, global, local, file, rg);
-				local.rg_rows = file.archive->chunks[file.chunk].layout.row_groups[rg].num_rows;
+				local.rg_rows = file.layout->row_groups[rg].num_rows;
 				local.offset = 0;
 				local.rg_loaded = true;
 				return true;
@@ -819,6 +1285,9 @@ bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, Native
 			return false;
 		}
 		local.rg = global.units[local.unit].rg_begin;
+		if (global.remote) {
+			PrefetchUnits(global, local.unit);
+		}
 	}
 }
 
@@ -941,8 +1410,20 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 				continue;
 			}
 			if (decoded.dictionary_encoded) {
-				SelectionVector rows(approved);
 				const uint32_t *ix = decoded.indexes.get() + start;
+				if (approved == n && n > 0) {
+					// Every row the same entry (a constant or nearly constant column): a constant vector, which what
+					// reads it handles once instead of per row.
+					bool constant = true;
+					for (idx_t i = 1; i < n && constant; i++) {
+						constant = ix[i] == ix[0];
+					}
+					if (constant) {
+						vec.Reference(decoded.dictionary->data.GetValue(ix[0]), count_t(n));
+						continue;
+					}
+				}
+				SelectionVector rows(approved);
 				if (approved == n) {
 					for (idx_t i = 0; i < n; i++) {
 						rows.set_index(i, ix[i]);
@@ -1023,29 +1504,9 @@ const TableFunction &NativeScanFunctionDefinition() {
 // ---------------------------------------------------------------------------------------------------------------
 // The optimizer rule.
 
-// "openzl://<archive>#chunk=<n>" -> archive and chunk number.
-bool SplitChunkPath(const string &path, string &archive, idx_t &chunk) {
-	const string scheme = "openzl://";
-	if (!StringUtil::StartsWith(path, scheme)) {
-		return false;
-	}
-	const auto hash = path.rfind("#chunk=");
-	if (hash == string::npos || hash + 7 >= path.size()) {
-		return false;
-	}
-	chunk = 0;
-	for (idx_t i = hash + 7; i < path.size(); i++) {
-		if (!StringUtil::CharacterIsDigit(path[i])) {
-			return false;
-		}
-		chunk = chunk * 10 + static_cast<idx_t>(path[i] - '0');
-	}
-	archive = path.substr(scheme.size(), hash - scheme.size());
-	return true;
-}
-
-// The native bind data for `get`, or nullptr when the scan must stay on read_parquet.
-unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet &get) {
+// The native bind data for `get`, or nullptr when the scan must stay on read_parquet. Without `scan`, only the
+// chunks' footers are needed (answering from statistics): a remote chunk's frames aren't read.
+unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet &get, bool scan = true) {
 	const string name = get.function.GetName().GetIdentifierName();
 	if (name != "read_parquet" && name != "parquet_scan") {
 		return nullptr;
@@ -1128,7 +1589,7 @@ unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet 
 	for (auto &file : multi->file_list->Files()) {
 		string archive_path;
 		idx_t chunk;
-		if (!SplitChunkPath(file.path, archive_path, chunk) || FileSystem::IsRemoteFile(archive_path)) {
+		if (!SplitChunkPath(file.path, archive_path, chunk)) {
 			return nullptr;
 		}
 		auto &archive = archives[archive_path];
@@ -1183,6 +1644,23 @@ unique_ptr<NativeScanBindData> TryNativeBind(ClientContext &context, LogicalGet 
 	}
 	if (result->files.empty()) {
 		return nullptr;
+	}
+	// Remote archives: read the whole layouts of the chunks the filters leave (their headers, in parallel), which
+	// decides whether the native scan can read them; chunks the filters rule out are never read from.
+	vector<column_t> scan_columns;
+	for (auto &id : column_ids) {
+		scan_columns.push_back(id.GetPrimaryIndex());
+	}
+	std::map<const NativeArchive *, vector<idx_t>> to_frame;
+	for (auto &file : result->files) {
+		if (scan && file.archive->remote && ChunkMayMatch(context, *result, &get.table_filters, scan_columns, file)) {
+			to_frame[file.archive.get()].push_back(file.chunk);
+		}
+	}
+	for (auto &entry : to_frame) {
+		if (!FrameChunks(*entry.first, entry.second)) {
+			return nullptr;
+		}
 	}
 	return result;
 }
@@ -1356,7 +1834,7 @@ bool TryStatsAggregates(ClientContext &context, unique_ptr<LogicalOperator> &op)
 	if (!needs_column) {
 		return false; // count(*) alone: read_parquet already counts from the footers
 	}
-	auto bind = TryNativeBind(context, get);
+	auto bind = TryNativeBind(context, get, false);
 	if (!bind) {
 		return false;
 	}
@@ -1415,12 +1893,13 @@ void OpenzlNativeScanOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 } // namespace
 
 void RegisterOpenzlNativeScan(DBConfig &config) {
-	config.AddExtensionOption(kNativeScanSetting,
-	                          "Read numeric and string columns of local chunked archives with the native scan instead "
-	                          "of read_parquet (read_openzl and read_parquet('openzl://...')), and answer ungrouped "
-	                          "count / min / max from the archive's statistics; scans it doesn't cover stay on "
-	                          "read_parquet.",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(
+	    kNativeScanSetting,
+	    "Read numeric and string columns of chunked archives (local or remote) with the native scan instead "
+	    "of read_parquet (read_openzl and read_parquet('openzl://...')), and answer ungrouped "
+	    "count / min / max from the archive's statistics; scans it doesn't cover stay on "
+	    "read_parquet.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	OptimizerExtension extension;
 	extension.optimize_function = OpenzlNativeScanOptimize;
 	OptimizerExtension::Register(config, extension);

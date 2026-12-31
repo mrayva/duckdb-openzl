@@ -73,13 +73,23 @@ struct OpenzlChunkData {
 	// True if this chunk is a column bundle (probing it on first call).
 	bool IsBundle();
 	void ReadBundle(char *out, uint64_t n, uint64_t location);
-	// Fetches and decompresses column (mini) `column` of the bundle if no other read has; returns it.
-	std::shared_ptr<const openzl_bridge::Bytes> LoadColumn(size_t column);
-	// Remote: fetches and decompresses several columns (minis) at once, with their read-ahead frames. Frames that lie
-	// close together in the archive come in one range, and every range in parallel parts (see ReadBundle).
-	void LoadColumns(const std::vector<size_t> &columns);
+	// Fetches and decompresses column (mini) `column` of the bundle if no other read has; returns it. Remote with
+	// `ahead`: fetches the same field's next frames with it and starts the next chunk's (see LoadColumn); a reader
+	// that plans its own fetches (the native scan) passes false.
+	std::shared_ptr<const openzl_bridge::Bytes> LoadColumn(size_t column, bool ahead = true);
+	// Remote: fetches and decompresses several columns (minis) at once (with read-ahead as LoadColumn's `ahead`).
+	// Frames that lie close together in the archive come in one range, and every range in parallel parts (see
+	// ReadBundle). Without `decompress`, the frames are kept compressed for a later LoadColumn (fetching ahead of use).
+	void LoadColumns(const std::vector<size_t> &columns, bool ahead = true, bool decompress = true);
 	// Decompresses `frame` as column `column` and keeps it (the caller holds that column's lock).
 	std::shared_ptr<const openzl_bridge::Bytes> StoreColumn(size_t column, const string &frame);
+	// After IsBundle() returned true: the bundle's index (its columns, raw pieces and stored footer).
+	const openzl_bridge::BundleIndex &GetBundleIndex();
+	// LoadColumn without `ahead`, and the chunk doesn't keep the column (for a reader that keeps it itself, the native
+	// scan).
+	std::shared_ptr<const openzl_bridge::Bytes> TakeColumn(size_t column);
+	// Drops the compressed frames fetched ahead of use that no read has taken.
+	void DropReadAhead();
 	// Decompressed bytes this chunk holds (whole chunk or columns), for the cross-query cache.
 	uint64_t CachedBytes();
 };
@@ -118,6 +128,8 @@ public:
 uint64_t OpenzlDecompressedChunks();
 // Counts a frame decompressed outside the file system (the native scan's column frames).
 void OpenzlCountDecompressedFrame();
+// Runs `task` on the remote fetch pool's threads, without waiting for it. `task` must not throw.
+void OpenzlSubmitFetch(std::function<void()> task);
 // The cross-query cache's LRU for objects other than chunks (the native scan's decompressed column frames): keeps
 // `object` alive as most recently used, accounted at `bytes`. No-op when the cache is off.
 void OpenzlCacheTouch(const std::shared_ptr<const void> &object, uint64_t bytes);

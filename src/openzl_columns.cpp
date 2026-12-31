@@ -621,7 +621,8 @@ bool StatsOf(TValue &md, ColumnChunkStats &out) {
 }
 } // namespace
 
-bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, ChunkLayout &out) {
+namespace {
+bool DescribeChunk(const BundleIndex *index, const std::string &footer, ChunkLayout &out) {
 	out = ChunkLayout();
 	if (!ParquetLeaves(footer, out.leaves)) {
 		return false;
@@ -637,9 +638,12 @@ bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, Ch
 	if (!row_groups) {
 		return false;
 	}
-	out.minis = index.columns;
+	const size_t n_minis = index ? index->columns.size() : 0;
+	if (index) {
+		out.minis = index->columns;
+	}
 	// Row groups per mini so far: a mini holds its column's chunks of consecutive row groups, in order.
-	std::vector<uint64_t> seen(index.columns.size(), 0);
+	std::vector<uint64_t> seen(n_minis, 0);
 	for (auto &group : row_groups->elems) {
 		RowGroupLayout layout;
 		auto nr = group.Field(rg::NUM_ROWS);
@@ -648,7 +652,7 @@ bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, Ch
 			return false;
 		}
 		layout.num_rows = static_cast<uint64_t>(nr->i);
-		std::vector<char> counted(index.columns.size(), 0);
+		std::vector<char> counted(n_minis, 0);
 		for (auto &chunk : cols->elems) {
 			ColumnChunkLayout c;
 			auto md = chunk.Field(cc::META_DATA);
@@ -660,23 +664,25 @@ bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, Ch
 			if (!dpo || dpo->i < 0) {
 				return false;
 			}
-			const uint64_t start =
-			    (dio && dio->i > 0 && dio->i < dpo->i) ? static_cast<uint64_t>(dio->i) : static_cast<uint64_t>(dpo->i);
-			auto seg = std::upper_bound(index.segments.begin(), index.segments.end(), start,
-			                            [](uint64_t loc, const ColumnSegment &s) { return loc < s.logical_start; });
-			if (seg == index.segments.begin()) {
-				return false;
+			if (index) {
+				const uint64_t start = (dio && dio->i > 0 && dio->i < dpo->i) ? static_cast<uint64_t>(dio->i)
+				                                                              : static_cast<uint64_t>(dpo->i);
+				auto seg = std::upper_bound(index->segments.begin(), index->segments.end(), start,
+				                            [](uint64_t loc, const ColumnSegment &s) { return loc < s.logical_start; });
+				if (seg == index->segments.begin()) {
+					return false;
+				}
+				--seg;
+				if (start >= seg->logical_start + seg->length || seg->column >= n_minis) {
+					return false;
+				}
+				c.mini = seg->column;
+				if (!counted[c.mini]) {
+					counted[c.mini] = 1;
+					seen[c.mini]++;
+				}
+				c.mini_row_group = seen[c.mini] - 1;
 			}
-			--seg;
-			if (start >= seg->logical_start + seg->length || seg->column >= index.columns.size()) {
-				return false;
-			}
-			c.mini = seg->column;
-			if (!counted[c.mini]) {
-				counted[c.mini] = 1;
-				seen[c.mini]++;
-			}
-			c.mini_row_group = seen[c.mini] - 1;
 			if (auto codec = md->Field(4)) {
 				c.codec = codec->i;
 			}
@@ -691,6 +697,15 @@ bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, Ch
 		out.row_groups.push_back(std::move(layout));
 	}
 	return true;
+}
+} // namespace
+
+bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, ChunkLayout &out) {
+	return DescribeChunk(&index, footer, out);
+}
+
+bool DescribeChunkFooter(const std::string &footer, ChunkLayout &out) {
+	return DescribeChunk(nullptr, footer, out);
 }
 
 bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk> &out) {

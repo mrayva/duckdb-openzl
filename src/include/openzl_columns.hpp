@@ -125,6 +125,9 @@ struct ChunkLayout {
 // From a bundle's index and its stored parquet footer (FileMetaData, its 4-byte length and "PAR1"). False if they
 // don't describe each other.
 bool DescribeBundleChunk(const BundleIndex &index, const std::string &footer, ChunkLayout &out);
+// The same from the footer alone: leaves, row groups, encodings and statistics, but no frames (minis empty, every
+// ColumnChunkLayout's mini and mini_row_group 0).
+bool DescribeChunkFooter(const std::string &footer, ChunkLayout &out);
 
 // The column chunks of a decompressed single-leaf column file (mini), one per row group: where they start (the
 // dictionary page if any) and how many bytes and rows they hold. False if it isn't one.
