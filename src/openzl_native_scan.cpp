@@ -1411,9 +1411,11 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			}
 			if (decoded.dictionary_encoded) {
 				const uint32_t *ix = decoded.indexes.get() + start;
-				if (approved == n && n > 0) {
+				if (approved == n && n > 0 && vec.GetType().InternalType() != PhysicalType::VARCHAR) {
 					// Every row the same entry (a constant or nearly constant column): a constant vector, which what
-					// reads it handles once instead of per row.
+					// reads it handles once instead of per row. Not for strings: DuckDB hashes a string dictionary
+					// vector's entries once per dictionary (and caches them), but a constant string again for every
+					// row it's combined with (CombineHash).
 					bool constant = true;
 					for (idx_t i = 1; i < n && constant; i++) {
 						constant = ix[i] == ix[0];

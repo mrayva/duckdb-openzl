@@ -760,6 +760,23 @@ bool ParseColumnFile(const char *file, size_t size, std::vector<ColumnFileChunk>
 }
 
 namespace {
+// A per-thread scratch array of uint32_t, kept between calls: a page's levels or indices (a row group's worth, often
+// megabytes) neither zero-filled nor given back to the heap each time.
+class ScratchU32 {
+public:
+	uint32_t *Get(uint64_t n) {
+		if (n > capacity) {
+			data.reset(new uint32_t[n]);
+			capacity = n;
+		}
+		return data.get();
+	}
+
+private:
+	std::unique_ptr<uint32_t[]> data;
+	uint64_t capacity = 0;
+};
+
 // Walks the pages of one uncompressed column chunk of a flat leaf (dictionary page, V1 / V2 data pages; definition
 // levels for an OPTIONAL leaf) and hands the values to `values`:
 //   bool Dictionary(const uint8_t *data, const uint8_t *end, uint64_t count, std::string &error)
@@ -776,7 +793,7 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 	const uint8_t *p = reinterpret_cast<const uint8_t *>(chunk);
 	const uint8_t *chunk_end = p + size;
 	uint64_t row = 0;
-	std::vector<uint32_t> levels, indices;
+	static thread_local ScratchU32 level_scratch, index_scratch;
 	auto fail = [&](const char *why) {
 		error = why;
 		return false;
@@ -874,9 +891,9 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 		uint64_t non_null = num_values;
 		const uint32_t *lv = nullptr;
 		if (optional) {
-			levels.resize(num_values);
+			uint32_t *levels = level_scratch.Get(num_values);
 			const uint8_t *q = def_begin;
-			if (!DecodeHybrid(q, def_end, 1, num_values, levels.data())) {
+			if (!DecodeHybrid(q, def_end, 1, num_values, levels)) {
 				return fail("malformed definition levels");
 			}
 			non_null = 0;
@@ -887,7 +904,7 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 				if (valid.empty()) {
 					valid.assign(rows, 1);
 				}
-				lv = levels.data();
+				lv = levels;
 			}
 		}
 		if (encoding == ENC_PLAIN) {
@@ -903,11 +920,11 @@ bool DecodeChunkPages(const char *chunk, size_t size, uint64_t rows, bool option
 				return fail("short dictionary indices");
 			}
 			const uint32_t bit_width = non_null > 0 ? *q++ : 0;
-			indices.resize(non_null);
-			if (non_null > 0 && !DecodeHybrid(q, page_end, bit_width, non_null, indices.data())) {
+			uint32_t *indices = index_scratch.Get(non_null);
+			if (non_null > 0 && !DecodeHybrid(q, page_end, bit_width, non_null, indices)) {
 				return fail("malformed dictionary indices");
 			}
-			if (!values.Gather(indices.data(), lv, row, num_values, valid, error)) {
+			if (!values.Gather(indices, lv, row, num_values, valid, error)) {
 				return false;
 			}
 		} else {
