@@ -894,8 +894,9 @@ the parquet path over an archive doesn't:
   pool as they arrive), one frame per column at a time, into reused buffers, so it doesn't page-fault in a fresh buffer
   per frame. After v0.2.3, when DuckDB's threads leave physical cores idle (`SET threads` below half the hardware
   threads) and the scan reads more than one column, up to half the idle cores decompress the frames of the next row
-  groups ahead; with all the cores DuckDB's, `SET threads` is the CPU the scan takes. (The parquet path always
-  decompresses on its read-ahead threads as well.)
+  groups ahead; after v0.2.5 a one-column scan does too, but only with `SET threads` at most a quarter of the physical
+  cores (with more threads the workers cost it more than they gain). With all the cores DuckDB's, `SET threads` is the
+  CPU the scan takes. (The parquet path always decompresses on its read-ahead threads as well.)
 - *Filters in the scan, and row groups skipped on statistics.* Pushed-down filters (also the dynamic ones from joins and
   top-N) run on the decoded values with DuckDB's own filter code, so results are exactly those of `read_parquet`; a row
   group whose min / max / null count rule a filter out isn't decompressed at all (not on FLOAT / DOUBLE, whose NaNs the
@@ -966,8 +967,22 @@ with) and added the decompress-ahead (above). `read_parquet` is the current buil
 | `sum(Bid_Price)` | 24 | 0.018s | **0.008s** | 0.038s | 0.012s |
 
 The native scan is now ahead of `read_parquet` on each of these. Where zstd parquet stays ahead (the numeric and
-all-columns hashes with 8 or more threads) it's the prices-as-plain-values layout again. With one thread,
-`read_parquet` is still faster on `sum(Bid_Price)` (0.047s against 0.088s), on its read-ahead threads.
+all-columns hashes with 8 or more threads) it's the prices-as-plain-values layout again.
+
+One-column scans with few threads after v0.2.5 (same setup, best of 4). The native scan now decompresses ahead for
+them too while `SET threads` is at most a quarter of the cores (above), as `read_parquet` does on its read-ahead
+threads; from 4 threads on (here) nothing changes:
+
+| Query | threads | native, v0.2.5 | native, now | `read_parquet` |
+|---|---|---|---|---|
+| `sum(Bid_Price)` | 1 | 0.091s | **0.037s** | 0.045s |
+| `sum(Bid_Price)` | 2 | 0.045s | **0.021s** | 0.029s |
+| `sum(Bid_Price)` | 3 | 0.031s | **0.023s** | 0.028s |
+| `sum(Sequence_Number)` | 1 | 0.069s | **0.038s** | 0.056s |
+| `sum(Sequence_Number)` | 2 | 0.035s | **0.021s** | 0.041s |
+| `sum(Bid_Size)` (dictionary) | 1 | 0.042s | **0.036s** | 0.038s |
+
+With that the native scan is ahead of `read_parquet` on each one-column NBBO scan measured, at 1 to 24 threads.
 
 **count / min / max from statistics** (after v0.2.2; with `openzl_native_scan`). An ungrouped aggregate of only
 `count(*)`, `count(column)`, `min` and `max` over an archive, with no `WHERE`, is answered from the row-group
