@@ -954,9 +954,12 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 		// Hardware threads come in pairs per physical core (SMT); without SMT this leaves some cores idle.
 		const uint64_t cores = std::thread::hardware_concurrency() / 2;
 		// Half the idle cores: measured on 12 cores, more workers than that cost more (the scan's threads then decode
-		// frames another core decompressed, out of their caches) than the overlap gains -- as does any worker for a
-		// one-column scan.
-		result->ahead_workers_max = result->column_ids.size() > 1 && cores > threads ? (cores - threads + 1) / 2 : 0;
+		// frames another core decompressed, out of their caches) than the overlap gains. A one-column scan decodes so
+		// little per frame that any worker costs it time once it has more than a quarter of the cores (on 12 cores:
+		// one worker took sum(Bid_Price) from 0.024s to 0.028s with 4 threads); with fewer threads the workers more
+		// than make up for it (1 thread: 0.087s -> 0.037s).
+		const bool workers_pay = result->column_ids.size() > 1 || threads * 4 <= cores;
+		result->ahead_workers_max = workers_pay && cores > threads ? (cores - threads + 1) / 2 : 0;
 	}
 	result->unit_done.assign(result->units.size(), false);
 	if (result->remote || result->ahead_workers_max) {
