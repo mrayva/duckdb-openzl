@@ -780,6 +780,7 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	}
 	idx_t spare_limit = 0;
 	std::vector<uint64_t> wanted;  // scratch: the column files of the row group being loaded
+	std::vector<uint64_t> keep;    // scratch: those and the loaded files of columns all NULL in it
 	vector<DecodedColumn> columns; // per column_ids entry
 	struct Filter {
 		idx_t column; // index into column_ids
@@ -1249,13 +1250,19 @@ void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFil
 	auto &group = file.layout->row_groups[rg];
 	const bool cache = OpenzlCacheEnabled();
 	local.wanted.clear();
+	local.keep.clear();
 	for (auto col : global.column_ids) {
 		auto &layout = group.columns[file.leaf_of_column[col]];
 		if (!AllNull(layout, group.num_rows)) {
 			local.wanted.push_back(layout.mini);
+			local.keep.push_back(layout.mini);
+		} else if (local.minis.count(layout.mini)) {
+			// All NULL in this row group (so not read here), but the column's frame also covers later row groups,
+			// where it may have values: keep it rather than read it again there (remotely, a round trip).
+			local.keep.push_back(layout.mini);
 		}
 	}
-	local.ReleaseMinis(global, &local.wanted);
+	local.ReleaseMinis(global, &local.keep);
 	// The frames this row group still needs: from the cross-query cache, or else read.
 	auto cache_key = [&](uint64_t mini_index) {
 		return file.archive->key + "\n" + std::to_string(file.chunk) + "\n" + std::to_string(mini_index);
@@ -1278,6 +1285,24 @@ void LoadMinis(NativeScanGlobal &global, NativeScanLocal &local, const NativeFil
 			fetch.push_back(mini_index);
 		}
 		found[mini_index] = std::move(mini);
+	}
+	if (file.archive->remote && !fetch.empty() && local.unit < global.units.size() &&
+	    rg == global.units[local.unit].rg_begin) {
+		// The unit's first row group, and its frames weren't fetched ahead (the unit was claimed before PrefetchUnits
+		// got to it, as the first units of a scan are): fetch its later row groups' frames with them, rather than a
+		// round trip per row group. Those already loaded or in flight are skipped.
+		std::set<uint64_t> later;
+		for (idx_t r = rg + 1; r < global.units[local.unit].rg_end; r++) {
+			auto &later_group = file.layout->row_groups[r];
+			for (auto col : global.column_ids) {
+				auto &layout = later_group.columns[file.leaf_of_column[col]];
+				if (!AllNull(layout, later_group.num_rows) && !local.minis.count(layout.mini) &&
+				    !found.count(layout.mini)) {
+					later.insert(layout.mini);
+				}
+			}
+		}
+		fetch.insert(fetch.end(), later.begin(), later.end());
 	}
 	if (file.archive->remote && fetch.size() > 1) {
 		// Remote: every missing frame in one go -- adjacent ones in one range, ranges in parallel parts. No read-ahead:

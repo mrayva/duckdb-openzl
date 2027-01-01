@@ -692,13 +692,18 @@ Same server and archive (20ms per request, 4 threads, best of 3); `read_parquet`
 | `sum(Bid_Price)` | 0.29s | 0.26s | **0.17s** | 84 / 100 | 0.30s | 0.27s | **0.18s** |
 | `GROUP BY Exchange` | 0.29s | 0.26s | **0.16s** | 83 / 85 | 0.29s | 0.27s | **0.18s** |
 | `WHERE Time BETWEEN ...` (most chunks) | 0.35s | 0.34s | **0.30s** | 171 / 138 | 0.44s | 0.44s | **0.34s** |
-| all 30 columns hashed | **0.89s** | 0.99s | 1.17s (after v0.2.4: 1.12s) | 240 / 212 | **0.91s** | 1.01s | 1.22s |
+| all 30 columns hashed | **0.89s** | 0.99s | 1.17s (see below) | 240 / 212 | **0.91s** | 1.01s | 1.22s |
 | `min(Bid_Price), max(Symbol), count(Offer_Size)` | 0.32s | 0.27s | **0.06s** | 3 / 133 | 0.35s | 0.29s | **0.07s** |
 
-Hashing all 30 columns is the native scan's slower case remotely: it decodes 20 string columns on DuckDB's 4 threads,
-where `read_parquet` spreads more of the work over other threads. (Locally the native scan is now ahead on it too; see
-the wide scans table.) Scans of up to about five string columns are faster natively (five: 0.36s vs 0.39s, 8 threads);
-where a remote scan of many string columns matters, `SET openzl_native_scan = false` reads it as before.
+Hashing all 30 columns was the native scan's slower case remotely. After v0.2.5 most of that gap is gone. A column
+whose row group was all NULL (statistics say so, so nothing is read there) dropped its frame, which also covers the next
+row groups, and the next row group fetched the frame again: a round trip each time, 37 of them in this scan. Now the
+frame is kept across the gap. Also, a scan thread waiting for its own frames no longer takes on another scan's queued
+range reads, and the first units of a scan, claimed before any read-ahead, fetch all their row groups' frames at once.
+On the official v2.0.1 CLI (the table above used a development build, slower on this query), all 30 columns at 20ms
+per request and 4 threads now take 0.72s natively (0.79s before; 203 requests, 240 before), against 0.71s for
+`read_parquet` and about 0.70s for zstd parquet. Scans of up to about five string columns are faster natively (five:
+0.36s vs 0.39s, 8 threads).
 The native scan's results were checked against `read_parquet` over HTTP with the differential test (about 2,100 queries
 over synthetic and NBBO archives and every container layout, about 1,100 of them on the native scan, 1 and 8 threads:
 no difference), under AddressSanitizer too, and on an archive rewritten between two queries of one session.
