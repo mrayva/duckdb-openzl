@@ -15,6 +15,7 @@ CREATE TABLE t AS SELECT
     CASE WHEN i >= 150000 THEN NULL ELSE i::BIGINT END AS nlate,
     DATE '2000-01-01' + (hash(i * 19) % 9000)::INTEGER AS dt,
     TIMESTAMP '2020-01-01' + to_microseconds((hash(i * 23) % 100000000000)::BIGINT) AS ts,
+    CASE WHEN i % 11 = 0 THEN NULL ELSE TIME '00:00:00' + to_microseconds((hash(i * 43) % 86400000000)::BIGINT) END AS tm,
     ((hash(i * 31) % 100000000)::BIGINT / 100::DECIMAL(9,2))::DECIMAL(9,2) AS dec4,
     ((hash(i * 37) % 1000000000000)::BIGINT / 10000::DECIMAL(18,4))::DECIMAL(18,4) AS dec8,
     'k' || (i % 1000) AS str,
@@ -39,7 +40,7 @@ CREATE VIEW a AS SELECT * FROM read_openzl('{TEST_DIR}/sa.zl');
 
 # Answered from the statistics: no scan left in the plan.
 query II
-EXPLAIN SELECT min(b), max(b), count(*), count(n50) FROM a;
+EXPLAIN SELECT min(b), max(b), count(*), count(n50), min(tm), max(tm) FROM a;
 ----
 physical_plan	<!REGEX>:.*(OPENZL_NATIVE_SCAN|READ_PARQUET|PARQUET_SCAN).*
 
@@ -49,7 +50,7 @@ EXPLAIN SELECT max(x) FROM (SELECT str AS x FROM a);
 physical_plan	<!REGEX>:.*(OPENZL_NATIVE_SCAN|READ_PARQUET|PARQUET_SCAN).*
 
 # Every answer matches the table, for each type, with NULLs, all-NULL columns and NULL only in later row groups.
-foreach c i b n50 nall nlate dt ts dec4 dec8 str sn sall bl slong
+foreach c i b n50 nall nlate dt ts tm dec4 dec8 str sn sall bl slong
 
 query I
 SELECT (SELECT [min({c})::VARCHAR, max({c})::VARCHAR, count({c})::VARCHAR, count(*)::VARCHAR] FROM a) IS NOT DISTINCT FROM (SELECT [min({c})::VARCHAR, max({c})::VARCHAR, count({c})::VARCHAR, count(*)::VARCHAR] FROM t);

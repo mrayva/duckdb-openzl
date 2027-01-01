@@ -26,6 +26,7 @@ CREATE TABLE t AS SELECT
     DATE '2000-01-01' + (hash(i * 19) % 9000)::INTEGER AS dt,
     TIMESTAMP '2020-01-01' + to_microseconds((hash(i * 23) % 100000000000)::BIGINT) AS ts,
     (TIMESTAMP '2021-01-01' + to_microseconds((hash(i * 29) % 100000000000)::BIGINT))::TIMESTAMPTZ AS tstz,
+    CASE WHEN i % 11 = 0 THEN NULL ELSE TIME '00:00:00' + to_microseconds((hash(i * 43) % 86400000000)::BIGINT) END AS tm,
     ((hash(i * 31) % 100000000)::BIGINT / 100::DECIMAL(9,2))::DECIMAL(9,2) AS dec4,
     ((hash(i * 37) % 1000000000000)::BIGINT / 10000::DECIMAL(18,4))::DECIMAL(18,4) AS dec8,
     (hash(i * 41) % 1000000)::DECIMAL(38,2) AS dec16,
@@ -47,7 +48,7 @@ CREATE VIEW n AS SELECT * EXCLUDE (dec16, sm) FROM read_openzl('{TEST_DIR}/ns.zl
 
 # The native scan takes numeric and string projections; DECIMAL(38) and SMALLINT stay on read_parquet.
 query II
-EXPLAIN SELECT i, b, lc, n50, nrare, nall, u, ub, f, d, dt, ts, tstz, dec4, dec8, sorted_b FROM n WHERE b > 0;
+EXPLAIN SELECT i, b, lc, n50, nrare, nall, u, ub, f, d, dt, ts, tstz, tm, dec4, dec8, sorted_b FROM n WHERE b > 0;
 ----
 physical_plan	<REGEX>:.*OPENZL_NATIVE_SCAN.*
 
@@ -95,12 +96,12 @@ SELECT count(*) FROM (SELECT i, lag(i) OVER (ROWS BETWEEN 1 PRECEDING AND CURREN
 0
 
 # Filters (applied in the scan, and row groups skipped by their statistics) match the same query on the table.
-foreach q b<-1000 b>=-400000000 sorted_b=42 sorted_b>=190 sorted_b<3 lc=3 lc<>3 n50>99000 n50<10 nrare=12 nall=1 u>3000000000 ub<1000000000000000000 dt>='2020-01-01' ts<'2020-02-01' tstz>'2023-01-01' dec4<1000.50 dec8>=50000000.0001 f<-9999
+foreach q b<-1000 b>=-400000000 sorted_b=42 sorted_b>=190 sorted_b<3 lc=3 lc<>3 n50>99000 n50<10 nrare=12 nall=1 u>3000000000 ub<1000000000000000000 dt>='2020-01-01' ts<'2020-02-01' tstz>'2023-01-01' tm<'06:00:00' tm>=TIME'23:59:00' tm=TIME'12:00:00' dec4<1000.50 dec8>=50000000.0001 f<-9999
 
 query II
-SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, dec4, dec8)::HUGEINT) FROM n WHERE {q}
+SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, tm, dec4, dec8)::HUGEINT) FROM n WHERE {q}
 EXCEPT
-SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, dec4, dec8)::HUGEINT) FROM t WHERE {q};
+SELECT count(*), sum(hash(i, b, lc, n50, nrare, u, ub, f, d, dt, ts, tstz, tm, dec4, dec8)::HUGEINT) FROM t WHERE {q};
 ----
 
 endloop

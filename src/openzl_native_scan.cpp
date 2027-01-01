@@ -3,12 +3,17 @@
 //
 // It is not called directly: an optimizer rule (OpenzlNativeScanOptimize) swaps it in for a read_parquet scan of
 // local openzl:// chunks when every column the scan reads is a flat INT32/INT64/FLOAT/DOUBLE leaf that maps onto
-// its DuckDB type byte for byte (INTEGER, BIGINT, the unsigned ones, FLOAT, DOUBLE, DATE, TIMESTAMP[_TZ] in
+// its DuckDB type byte for byte (INTEGER, BIGINT, the unsigned ones, FLOAT, DOUBLE, DATE, TIME and TIMESTAMP[_TZ] in
 // microseconds, DECIMAL stored as INT32/INT64), every chunk stores them uncompressed, PLAIN or dictionary-encoded, and
 // the scan uses no option the native scan doesn't implement (virtual columns, file names, Hive partitions, union by
 // name, ...). Anything else stays on read_parquet. Pushed filters, dynamic ones included, are applied exactly with
 // DuckDB's own filter executor, and row groups whose statistics rule a filter out are skipped. Output order is
 // the archive's (batch indexes follow chunk and row-group order), as read_parquet's.
+//
+// DuckLake tables whose data files are local openzl:// chunks get the same decoding per file: in a read-only plan the
+// rule wraps the DuckLake scan's MultiFileReader so that each chunk is opened with OpenzlNativeFileReader, which
+// applies DuckLake's deletes and the file row number (rowid) itself and hands the file back to the parquet reader when
+// the scan needs something it doesn't implement (casts pushed into the reader, nested columns, other virtual columns).
 
 #include "openzl_bridge.hpp"
 #include "openzl_columns.hpp"
@@ -20,6 +25,9 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/base_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_function.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
@@ -410,6 +418,10 @@ idx_t NativeWidth(const openzl_bridge::ParquetLeaf &leaf, const LogicalType &typ
 		return pt == 5 && ct == -1 ? 8 : 0;
 	case LogicalTypeId::DATE:
 		return pt == 1 && ct == 6 ? 4 : 0;
+	case LogicalTypeId::TIME:
+		// INT64 TIME_MICROS: DuckDB's dtime_t is microseconds since midnight. (The parquet reader binds a UTC-adjusted
+		// time as TIME_TZ, and TIME_MILLIS / nanosecond times need converting, so those never reach this case.)
+		return pt == 2 && ct == 8 ? 8 : 0;
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 		return pt == 2 && ct == 10 ? 8 : 0; // TIMESTAMP_MICROS
@@ -530,6 +542,8 @@ Value StatValue(const string &bytes, const LogicalType &type, idx_t width) {
 		return Value::BIGINT(v);
 	case LogicalTypeId::DATE:
 		return Value::DATE(date_t(static_cast<int32_t>(v)));
+	case LogicalTypeId::TIME:
+		return Value::TIME(dtime_t(v));
 	case LogicalTypeId::TIMESTAMP:
 		return Value::TIMESTAMP(timestamp_t(v));
 	case LogicalTypeId::TIMESTAMP_TZ:
@@ -704,6 +718,13 @@ struct NativeScanGlobal : public GlobalTableFunctionState {
 	optional_ptr<TableFilterSet> filters;
 	vector<NativeFile> files;                         // the bind data's, re-checked against the archives
 	std::map<string, unique_ptr<FileHandle>> handles; // per local archive path, opened for parallel access
+	// A DuckLake data file read by OpenzlNativeFileReader (one file): a unit per claim (TryInitializeScan hands one
+	// out, NextRowGroup stops at its end), the reader's output positions and rows, the rows DuckLake deleted.
+	bool single_unit = false;
+	vector<idx_t> output_pos;                         // per column_ids entry, its output vector (identity if empty)
+	idx_t row_number_out = DConstants::INVALID_INDEX; // output vector of the file row number, if read
+	optional_ptr<DeleteFilter> deletion_filter;
+	vector<uint64_t> rg_row_start; // per row group of the (one) file: its first row in the file
 	idx_t MaxThreads() const override {
 		return MaxValue<idx_t>(1, units.size());
 	}
@@ -752,6 +773,7 @@ struct DecodedColumn {
 struct NativeScanLocal : public LocalTableFunctionState {
 	idx_t unit = DConstants::INVALID_INDEX; // current unit (its index is the batch index)
 	idx_t rg = 0;                           // current (or next) row group of the unit
+	bool claimed = false;                   // single_unit: `unit` was just handed out, not started
 	bool rg_loaded = false;
 	uint64_t rg_rows = 0, offset = 0;
 	// The unit's decompressed column files, by mini index.
@@ -846,12 +868,14 @@ bool ChunkMayMatch(ClientContext &context, const NativeScanBindData &bind, optio
 	return false;
 }
 
-unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	auto &bind = input.bind_data->Cast<NativeScanBindData>();
+unique_ptr<NativeScanGlobal> MakeNativeGlobal(ClientContext &context, const NativeScanBindData &bind,
+                                              vector<column_t> column_ids, vector<idx_t> projection_ids,
+                                              optional_ptr<TableFilterSet> filters, bool single_unit) {
 	auto result = make_uniq<NativeScanGlobal>();
-	result->column_ids = input.column_ids;
-	result->projection_ids = input.projection_ids;
-	result->filters = input.filters;
+	result->column_ids = std::move(column_ids);
+	result->projection_ids = std::move(projection_ids);
+	result->filters = filters;
+	result->single_unit = single_unit;
 	if (result->filters && result->filters->HasMultiColumnFilters()) {
 		throw InternalException("openzl native scan: multi-column filters");
 	}
@@ -951,7 +975,7 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 	for (auto &file : result->files) {
 		any_local = any_local || (file.layout && !file.archive->remote);
 	}
-	if (any_local) {
+	if (any_local && !single_unit) {
 		// Hardware threads come in pairs per physical core (SMT); without SMT this leaves some cores idle.
 		const uint64_t cores = std::thread::hardware_concurrency() / 2;
 		// Half the idle cores: measured on 12 cores, more workers than that cost more (the scan's threads then decode
@@ -997,7 +1021,12 @@ unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context
 		}
 		result->prefetch_budget = MinValue(result->prefetch_budget, kNativePrefetchMaxBytes);
 	}
-	return std::move(result);
+	return result;
+}
+
+unique_ptr<GlobalTableFunctionState> NativeScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<NativeScanBindData>();
+	return MakeNativeGlobal(context, bind, input.column_ids, input.projection_ids, input.filters, false);
 }
 
 // Local archives: reads frame `mini_index` of the file's chunk (through `frame`, a scratch buffer) and decompresses
@@ -1179,19 +1208,17 @@ void PrefetchUnits(NativeScanGlobal &global, idx_t claimed) {
 	}
 }
 
-unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
-                                                        GlobalTableFunctionState *global_p) {
-	auto &global = global_p->Cast<NativeScanGlobal>();
+unique_ptr<NativeScanLocal> MakeNativeLocal(ClientContext &client, const NativeScanBindData &bind,
+                                            const NativeScanGlobal &global) {
 	auto result = make_uniq<NativeScanLocal>();
 	result->columns.resize(global.column_ids.size());
 	result->spare_limit = global.column_ids.size() + 2;
 	result->filter_sel.Initialize(STANDARD_VECTOR_SIZE);
 	if (global.filters) {
-		auto &bind = input.bind_data->Cast<NativeScanBindData>();
 		for (auto &entry : *global.filters) {
 			NativeScanLocal::Filter filter;
 			filter.column = entry.GetIndex().GetIndex();
-			filter.state = TableFilterState::Initialize(context.client, entry.Filter());
+			filter.state = TableFilterState::Initialize(client, entry.Filter());
 			const auto &type = bind.types[global.column_ids[filter.column]];
 			// Whether a NULL passes: decides an all-NULL column chunk at once, and dictionary filtering needs no.
 			auto &expression = ExpressionFilter::GetExpressionFilter(entry.Filter(), "openzl native scan");
@@ -1201,7 +1228,13 @@ unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &contex
 			result->filters.push_back(std::move(filter));
 		}
 	}
-	return std::move(result);
+	return result;
+}
+
+unique_ptr<LocalTableFunctionState> NativeScanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
+                                                        GlobalTableFunctionState *global_p) {
+	return MakeNativeLocal(context.client, input.bind_data->Cast<NativeScanBindData>(),
+	                       global_p->Cast<NativeScanGlobal>());
 }
 
 std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, NativeScanLocal &local,
@@ -1474,6 +1507,12 @@ void DecodeVector(const NativeScanBindData &bind, NativeScanGlobal &global, Nati
 bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, NativeScanGlobal &global,
                   NativeScanLocal &local) {
 	while (true) {
+		if (global.single_unit && local.claimed) {
+			local.claimed = false;
+			if (global.remote) {
+				PrefetchUnits(global, local.unit);
+			}
+		}
 		if (local.unit != DConstants::INVALID_INDEX && local.unit < global.units.size()) {
 			auto &unit = global.units[local.unit];
 			auto &file = global.files[unit.file];
@@ -1493,6 +1532,9 @@ bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, Native
 		local.ReleaseMinis(global);
 		if (global.ahead_workers_max && local.unit < global.units.size()) {
 			global.FinishUnit(local.unit);
+		}
+		if (global.single_unit) {
+			return false; // the claimed unit is done: the reader hands out the next one
 		}
 		local.unit = global.next.fetch_add(1);
 		if (local.unit >= global.units.size()) {
@@ -1515,10 +1557,8 @@ void Gather(data_ptr_t dst, const_data_ptr_t src, const SelectionVector &sel, id
 	}
 }
 
-void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind = data.bind_data->Cast<NativeScanBindData>();
-	auto &global = data.global_state->Cast<NativeScanGlobal>();
-	auto &local = data.local_state->Cast<NativeScanLocal>();
+void NativeScanChunk(ClientContext &context, const NativeScanBindData &bind, NativeScanGlobal &global,
+                     NativeScanLocal &local, DataChunk &output) {
 	const idx_t n_out = global.projection_ids.empty() ? global.column_ids.size() : global.projection_ids.size();
 	while (true) {
 		if (!local.rg_loaded || local.offset >= local.rg_rows) {
@@ -1538,6 +1578,14 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 		SelectionVector sel;
 		sel.Initialize(nullptr);
 		idx_t approved = n;
+		if (global.deletion_filter) {
+			// As the parquet reader: the rows DuckLake deleted go first (the filter keeps its own buffer in `sel`).
+			approved =
+			    global.deletion_filter->Filter(static_cast<row_t>(global.rg_row_start[local.rg] + start), n, sel);
+			if (approved == 0) {
+				continue;
+			}
+		}
 		vector<unique_ptr<Vector>> views(global.column_ids.size());
 		auto view = [&](idx_t p) -> Vector & {
 			if (!views[p]) {
@@ -1620,7 +1668,7 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 			const column_t col = global.column_ids[p];
 			const idx_t width = bind.widths[col];
 			auto &decoded = local.columns[p];
-			auto &vec = output.data[o];
+			auto &vec = output.data[global.output_pos.empty() ? o : global.output_pos[o]];
 			if (decoded.all_null) {
 				vec.SetVectorType(VectorType::CONSTANT_VECTOR);
 				ConstantVector::SetNull(vec, true);
@@ -1689,9 +1737,22 @@ void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataCh
 				}
 			}
 		}
+		if (global.row_number_out != DConstants::INVALID_INDEX) {
+			auto &vec = output.data[global.row_number_out];
+			auto dst = FlatVector::GetDataMutable<int64_t>(vec);
+			const int64_t first = static_cast<int64_t>(global.rg_row_start[local.rg] + start);
+			for (idx_t i = 0; i < approved; i++) {
+				dst[i] = first + static_cast<int64_t>(sel.get_index(i));
+			}
+		}
 		output.SetCardinality(approved);
 		return;
 	}
+}
+
+void NativeScanFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	NativeScanChunk(context, data.bind_data->Cast<NativeScanBindData>(), data.global_state->Cast<NativeScanGlobal>(),
+	                data.local_state->Cast<NativeScanLocal>(), output);
 }
 
 OperatorPartitionData NativeScanPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {
@@ -1719,6 +1780,461 @@ const TableFunction &NativeScanFunctionDefinition() {
 		return f;
 	}();
 	return *fn;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DuckLake data files. A DuckLake table scan (ducklake_scan) is read_parquet's scan with DuckLake's MultiFileReader,
+// which opens every data file with the parquet reader. For a read-only plan the rule wraps that MultiFileReader:
+// each local openzl:// chunk it opens is read with OpenzlNativeFileReader, which decodes natively what the native
+// scan can and otherwise hands the whole file to the parquet reader DuckLake made for it.
+
+class OpenzlNativeFileReader : public BaseFileReader {
+public:
+	OpenzlNativeFileReader(shared_ptr<BaseFileReader> delegate_p, shared_ptr<const NativeArchive> archive_p,
+	                       idx_t chunk_p)
+	    : BaseFileReader(delegate_p->file), delegate(std::move(delegate_p)), archive(std::move(archive_p)),
+	      chunk(chunk_p) {
+		file_list_idx = delegate->file_list_idx;
+		columns = delegate->columns;
+		column_name_index.Build(columns);
+	}
+
+	bool UseCastMap() const override {
+		return delegate->UseCastMap();
+	}
+	void AddVirtualColumn(column_t virtual_column_id) override {
+		// The mapper appended the column to `columns` first, which the delegate's AddVirtualColumn expects of its own.
+		delegate->columns = columns;
+		delegate->column_name_index.Build(delegate->columns);
+		delegate->AddVirtualColumn(virtual_column_id);
+		virtual_ids.push_back(virtual_column_id);
+	}
+	shared_ptr<BaseUnionData> GetUnionData(idx_t file_idx) override {
+		return delegate->GetUnionData(file_idx);
+	}
+	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name) override {
+		return delegate->GetStatistics(context, name);
+	}
+	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override {
+		return delegate->GetVirtualColumnStatistics(context, virtual_column_id);
+	}
+	void PrepareReader(ClientContext &context, GlobalTableFunctionState &gstate) override {
+		if (!Decide(context)) {
+			delegate->PrepareReader(context, gstate);
+		}
+	}
+	void PrepareReadAhead(ClientContext &context, GlobalTableFunctionState &gstate) override {
+		if (!Decide(context)) {
+			delegate->PrepareReadAhead(context, gstate);
+		}
+	}
+	bool TryInitializeScan(ClientContext &context, GlobalTableFunctionState &gstate,
+	                       LocalTableFunctionState &lstate) override {
+		if (!Decide(context)) {
+			return delegate->TryInitializeScan(context, gstate, lstate);
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		if (next_unit >= global->units.size()) {
+			return false;
+		}
+		auto &local = locals[&lstate];
+		if (!local) {
+			local = MakeNativeLocal(context, *bind, *global);
+		}
+		local->unit = next_unit++;
+		local->rg = global->units[local->unit].rg_begin;
+		local->rg_loaded = false;
+		local->claimed = true;
+		return true;
+	}
+	void PrepareScan(ClientContext &context, GlobalTableFunctionState &gstate,
+	                 LocalTableFunctionState &lstate) override {
+		if (!native) {
+			delegate->PrepareScan(context, gstate, lstate);
+		}
+	}
+	AsyncResult ScheduleIO(ClientContext &context, GlobalTableFunctionState &gstate,
+	                       LocalTableFunctionState &lstate) override {
+		if (!native) {
+			return delegate->ScheduleIO(context, gstate, lstate);
+		}
+		return SourceResultType::HAVE_MORE_OUTPUT;
+	}
+	AsyncResult Scan(ClientContext &context, GlobalTableFunctionState &gstate, LocalTableFunctionState &lstate,
+	                 DataChunk &chunk) override {
+		if (!native) {
+			return delegate->Scan(context, gstate, lstate, chunk);
+		}
+		NativeScanLocal *local;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			local = locals.at(&lstate).get();
+		}
+		NativeScanChunk(context, *bind, *global, *local, chunk);
+		// An empty chunk: the claimed unit is done.
+		return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
+	}
+	void FinishFile(ClientContext &context, GlobalTableFunctionState &gstate) override {
+		if (!native) {
+			delegate->FinishFile(context, gstate);
+		}
+	}
+	double GetProgressInFile(ClientContext &context) override {
+		if (!native) {
+			return delegate->GetProgressInFile(context);
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		return global->units.empty() ? 100.0 : 100.0 * double(next_unit) / double(global->units.size());
+	}
+	InsertionOrderPreservingMap<Value> GetMetadata() const override {
+		return delegate->GetMetadata();
+	}
+	string GetReaderType() const override {
+		return delegate->GetReaderType();
+	}
+
+	// Whether the file is read natively (decided once, when the scan's columns, filters and deletes are known).
+	bool Decide(ClientContext &context) {
+		std::lock_guard<std::mutex> guard(lock);
+		if (!decided) {
+			decided = true;
+			native = TryNative(context);
+			if (!native) {
+				HandOver();
+			}
+		}
+		return native;
+	}
+
+private:
+	bool TryNative(ClientContext &context) {
+		if (archive->remote || chunk >= archive->chunks.size() || UseCastMap() || !expression_map.empty() ||
+		    !cast_map.empty() || (filters && filters->HasMultiColumnFilters())) {
+			return false;
+		}
+		// The virtual columns the mapper added to `columns`, last: only the file row number is read natively.
+		if (virtual_ids.size() > columns.size()) {
+			return false;
+		}
+		const idx_t first_virtual = columns.size() - virtual_ids.size();
+		idx_t row_number_col = DConstants::INVALID_INDEX;
+		for (idx_t v = 0; v < virtual_ids.size(); v++) {
+			if (virtual_ids[v] != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER ||
+			    row_number_col != DConstants::INVALID_INDEX) {
+				return false;
+			}
+			row_number_col = first_virtual + v;
+		}
+		auto &layout = archive->chunks[chunk].layout;
+		auto result = make_uniq<NativeScanBindData>();
+		result->types.reserve(columns.size());
+		for (auto &column : columns) {
+			result->names.push_back(column.name.GetIdentifierName());
+			result->types.push_back(column.type);
+		}
+		result->widths.assign(columns.size(), 0);
+		result->optional.assign(columns.size(), true);
+		NativeFile native_file;
+		native_file.archive = archive;
+		native_file.chunk = chunk;
+		native_file.leaf_of_column.assign(columns.size(), DConstants::INVALID_INDEX);
+		vector<column_t> native_ids;
+		vector<idx_t> output_pos;
+		vector<idx_t> native_pos(column_ids.size(), DConstants::INVALID_INDEX); // per reader position
+		idx_t row_number_out = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < column_ids.size(); i++) {
+			const idx_t col = column_ids[MultiFileLocalIndex(i)].GetId();
+			if (col >= columns.size() || i >= column_indexes.size() || column_indexes[i].HasChildren() ||
+			    column_indexes[i].IsRowIdColumn()) {
+				return false;
+			}
+			// The scan may want the column in another type (a cast pushed into the reader): the parquet reader's.
+			if (column_indexes[i].HasType() && column_indexes[i].GetScanType() != columns[col].type) {
+				return false;
+			}
+			if (col == row_number_col) {
+				if (row_number_out != DConstants::INVALID_INDEX || columns[col].type.id() != LogicalTypeId::BIGINT) {
+					return false;
+				}
+				row_number_out = i;
+				continue;
+			}
+			if (col >= first_virtual) {
+				return false;
+			}
+			if (native_file.leaf_of_column[col] == DConstants::INVALID_INDEX) {
+				idx_t leaf = DConstants::INVALID_INDEX;
+				for (idx_t l = 0; l < layout.leaves.size(); l++) {
+					if (!layout.leaves[l].name.empty() && layout.leaves[l].name == result->names[col]) {
+						leaf = l;
+						break;
+					}
+				}
+				if (leaf == DConstants::INVALID_INDEX) {
+					return false;
+				}
+				const idx_t width = NativeWidth(layout.leaves[leaf], result->types[col]);
+				if (!width) {
+					return false;
+				}
+				for (auto &group : layout.row_groups) {
+					if (!NativeChunkSupported(group.columns[leaf])) {
+						return false;
+					}
+				}
+				result->widths[col] = width;
+				result->optional[col] = layout.leaves[leaf].repetition == 1;
+				native_file.leaf_of_column[col] = leaf;
+			}
+			native_pos[i] = native_ids.size();
+			native_ids.push_back(col);
+			output_pos.push_back(i);
+		}
+		// The filters, keyed by reader position, re-keyed by native position (none may be on the row number).
+		if (filters && filters->HasFilters()) {
+			native_filters = make_uniq<TableFilterSet>();
+			for (auto &entry : *filters) {
+				const idx_t p = entry.GetIndex().GetIndex();
+				if (p >= native_pos.size() || native_pos[p] == DConstants::INVALID_INDEX) {
+					return false;
+				}
+				native_filters->PushFilter(ProjectionIndex(native_pos[p]),
+				                           entry.Filter().Cast<ExpressionFilter>().Copy());
+			}
+		}
+		result->total_rows = archive->chunks[chunk].num_rows;
+		result->files.push_back(std::move(native_file));
+		bind = std::move(result);
+		global = MakeNativeGlobal(context, *bind, std::move(native_ids), {}, native_filters.get(), true);
+		global->output_pos = std::move(output_pos);
+		global->row_number_out = row_number_out;
+		global->deletion_filter = deletion_filter.get();
+		uint64_t start = 0;
+		for (auto &group : layout.row_groups) {
+			global->rg_row_start.push_back(start);
+			start += group.num_rows;
+		}
+		return true;
+	}
+
+	// Not read natively: the parquet reader gets what the scan set up on this reader, and reads the file.
+	void HandOver() {
+		delegate->file_list_idx = file_list_idx;
+		delegate->columns = columns;
+		delegate->column_name_index.Build(delegate->columns);
+		delegate->column_ids = column_ids;
+		delegate->column_indexes = column_indexes;
+		// Copies: the scan goes on reading these from this reader (the decode chunk's types, for one).
+		delegate->filters = filters ? filters->Copy() : nullptr;
+		delegate->expression_map.clear();
+		for (auto &entry : expression_map) {
+			delegate->expression_map.emplace(
+			    entry.first, BaseFileReaderExpression(entry.second.expression->Copy(), entry.second.column_indexes));
+		}
+		delegate->cast_map = cast_map;
+		if (deletion_filter) {
+			delegate->deletion_filter = make_uniq<BorrowedDeleteFilter>(*deletion_filter);
+		}
+		delegate->filter_global_indices = filter_global_indices;
+	}
+
+	shared_ptr<BaseFileReader> delegate;
+	shared_ptr<const NativeArchive> archive;
+	idx_t chunk;
+	vector<column_t> virtual_ids;
+
+	std::mutex lock;
+	bool decided = false;
+	std::atomic<bool> native {false};
+	unique_ptr<NativeScanBindData> bind;
+	unique_ptr<TableFilterSet> native_filters;
+	unique_ptr<NativeScanGlobal> global;
+	idx_t next_unit = 0;
+	std::unordered_map<const LocalTableFunctionState *, unique_ptr<NativeScanLocal>> locals;
+};
+
+// DuckLake's MultiFileReader, with every call passed on to it, except that openzl:// chunks get the reader above.
+class OpenzlDuckLakeMultiFileReader : public MultiFileReader {
+public:
+	explicit OpenzlDuckLakeMultiFileReader(unique_ptr<MultiFileReader> inner_p) : inner(std::move(inner_p)) {
+	}
+	unique_ptr<MultiFileReader> inner;
+
+	vector<OpenFileInfo> ParseFileList(const Value &input) override {
+		return inner->ParseFileList(input);
+	}
+	shared_ptr<MultiFileList> CreateFileList(ClientContext &context, const vector<string> &paths,
+	                                         const FileGlobInput &glob_input) override {
+		return inner->CreateFileList(context, paths, glob_input);
+	}
+	shared_ptr<MultiFileList> CreateFileList(ClientContext &context, vector<OpenFileInfo> files,
+	                                         const FileGlobInput &glob_input) override {
+		return inner->CreateFileList(context, std::move(files), glob_input);
+	}
+	bool ParseCopyOption(const Identifier &key, const vector<Value> &values, MultiFileOptions &options) override {
+		return inner->ParseCopyOption(key, values, options);
+	}
+	bool ParseOption(const Identifier &key, const Value &val, MultiFileOptions &options,
+	                 ClientContext &context) override {
+		return inner->ParseOption(key, val, options, context);
+	}
+	unique_ptr<MultiFileList> ComplexFilterPushdown(ClientContext &context, MultiFileList &files,
+	                                                const MultiFileOptions &options, MultiFilePushdownInfo &info,
+	                                                vector<unique_ptr<Expression>> &filters) override {
+		return inner->ComplexFilterPushdown(context, files, options, info, filters);
+	}
+	unique_ptr<MultiFileList> DynamicFilterPushdown(const MultiFileList &files,
+	                                                MultiFileDynamicPushdownInfo &pushdown_info) override {
+		return inner->DynamicFilterPushdown(files, pushdown_info);
+	}
+	bool Bind(MultiFileOptions &options, MultiFileList &files, vector<LogicalType> &return_types,
+	          vector<Identifier> &names, MultiFileReaderBindData &bind_data) override {
+		return inner->Bind(options, files, return_types, names, bind_data);
+	}
+	void BindOptions(MultiFileOptions &options, MultiFileList &files, vector<LogicalType> &return_types,
+	                 vector<Identifier> &names, MultiFileReaderBindData &bind_data) override {
+		inner->BindOptions(options, files, return_types, names, bind_data);
+	}
+	unique_ptr<MultiFileReaderGlobalState>
+	InitializeGlobalState(ClientContext &context, const MultiFileOptions &file_options,
+	                      const MultiFileReaderBindData &bind_data, const MultiFileList &file_list,
+	                      const vector<MultiFileColumnDefinition> &global_columns,
+	                      const vector<ColumnIndex> &global_column_ids) override {
+		return inner->InitializeGlobalState(context, file_options, bind_data, file_list, global_columns,
+		                                    global_column_ids);
+	}
+	void FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &file_options,
+	                  const MultiFileReaderBindData &options, const vector<MultiFileColumnDefinition> &global_columns,
+	                  const vector<ColumnIndex> &global_column_ids, ClientContext &context,
+	                  optional_ptr<MultiFileReaderGlobalState> global_state) override {
+		inner->FinalizeBind(reader_data, file_options, options, global_columns, global_column_ids, context,
+		                    global_state);
+	}
+	ReaderInitializeType CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
+	                                   const vector<MultiFileColumnDefinition> &global_columns,
+	                                   const vector<ColumnIndex> &global_column_ids,
+	                                   optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
+	                                   const MultiFileReaderBindData &bind_data,
+	                                   const virtual_column_map_t &virtual_columns,
+	                                   MultiFileColumnMappingMode mapping_mode) override {
+		return inner->CreateMapping(context, reader_data, global_columns, global_column_ids, filters, multi_file_list,
+		                            bind_data, virtual_columns, mapping_mode);
+	}
+	ReaderInitializeType CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
+	                                   const vector<MultiFileColumnDefinition> &global_columns,
+	                                   const vector<ColumnIndex> &global_column_ids,
+	                                   optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
+	                                   const MultiFileReaderBindData &bind_data,
+	                                   const virtual_column_map_t &virtual_columns) override {
+		return inner->CreateMapping(context, reader_data, global_columns, global_column_ids, filters, multi_file_list,
+		                            bind_data, virtual_columns);
+	}
+	void FinalizeChunk(ClientContext &context, const MultiFileBindData &bind_data, BaseFileReader &reader,
+	                   const MultiFileReaderData &reader_data, DataChunk &input_chunk, DataChunk &output_chunk,
+	                   ExpressionExecutor &executor, optional_ptr<MultiFileReaderGlobalState> global_state) override {
+		inner->FinalizeChunk(context, bind_data, reader, reader_data, input_chunk, output_chunk, executor,
+		                     global_state);
+	}
+	void GetPartitionData(ClientContext &context, const MultiFileReaderBindData &bind_data,
+	                      const MultiFileReaderData &reader_data, optional_ptr<MultiFileReaderGlobalState> global_state,
+	                      const OperatorPartitionInfo &partition_info, OperatorPartitionData &partition_data) override {
+		inner->GetPartitionData(context, bind_data, reader_data, global_state, partition_info, partition_data);
+	}
+	ReaderInitializeType InitializeReader(MultiFileReaderData &reader_data, const MultiFileBindData &bind_data,
+	                                      const vector<MultiFileColumnDefinition> &global_columns,
+	                                      const vector<ColumnIndex> &global_column_ids,
+	                                      optional_ptr<TableFilterSet> table_filters, ClientContext &context,
+	                                      MultiFileGlobalState &gstate) override {
+		return inner->InitializeReader(reader_data, bind_data, global_columns, global_column_ids, table_filters,
+		                               context, gstate);
+	}
+	shared_ptr<BaseFileReader> CreateReader(ClientContext &context, GlobalTableFunctionState &gstate,
+	                                        BaseUnionData &union_data, const MultiFileBindData &bind_data) override {
+		return inner->CreateReader(context, gstate, union_data, bind_data);
+	}
+	shared_ptr<BaseFileReader> CreateReader(ClientContext &context, GlobalTableFunctionState &gstate,
+	                                        const OpenFileInfo &file, idx_t file_idx,
+	                                        const MultiFileBindData &bind_data) override {
+		auto reader = inner->CreateReader(context, gstate, file, file_idx, bind_data);
+		string archive_path;
+		idx_t chunk;
+		if (!reader || reader->GetReaderType() != "Parquet" ||
+		    !SplitChunkPath(reader->GetFileName(), archive_path, chunk)) {
+			return reader;
+		}
+		auto archive = GetNativeArchive(context, archive_path);
+		if (!archive || archive->remote || chunk >= archive->chunks.size()) {
+			return reader;
+		}
+		return make_shared_ptr<OpenzlNativeFileReader>(std::move(reader), std::move(archive), chunk);
+	}
+	shared_ptr<BaseFileReader> CreateReader(ClientContext &context, const OpenFileInfo &file,
+	                                        BaseFileReaderOptions &options, const MultiFileOptions &file_options,
+	                                        MultiFileReaderInterface &interface) override {
+		return inner->CreateReader(context, file, options, file_options, interface);
+	}
+	TablePartitionInfo GetPartitionInfo(ClientContext &context, const MultiFileReaderBindData &bind_data,
+	                                    TableFunctionPartitionInput &input) override {
+		return inner->GetPartitionInfo(context, bind_data, input);
+	}
+	unique_ptr<Expression> GetConstantVirtualColumn(MultiFileReaderData &reader_data, idx_t column_id,
+	                                                const LogicalType &type) override {
+		return inner->GetConstantVirtualColumn(reader_data, column_id, type);
+	}
+	MultiFileReaderVirtualColumnBinding
+	GetVirtualColumnExpression(ClientContext &context, MultiFileReaderData &reader_data,
+	                           const vector<MultiFileColumnDefinition> &local_columns, const idx_t column_id,
+	                           const LogicalType &type, MultiFileLocalIndex local_index) override {
+		return inner->GetVirtualColumnExpression(context, reader_data, local_columns, column_id, type, local_index);
+	}
+	unique_ptr<MultiFileReader> Copy() const override {
+		return make_uniq<OpenzlDuckLakeMultiFileReader>(inner->Copy());
+	}
+	FileGlobInput GetGlobInput(MultiFileReaderInterface &interface) override {
+		return inner->GetGlobInput(interface);
+	}
+};
+
+// A read-only plan's DuckLake scan of some local openzl:// chunk: its MultiFileReader wrapped. (DuckLake's DELETE
+// casts the scan's MultiFileReader to its own, so plans that delete, update or merge keep it.)
+void TryWrapDuckLakeScan(ClientContext &context, LogicalGet &get) {
+	if (get.function.GetName().GetIdentifierName() != "ducklake_scan") {
+		return;
+	}
+	auto multi = dynamic_cast<MultiFileBindData *>(get.bind_data.get());
+	if (!multi || !multi->file_list || !multi->multi_file_reader ||
+	    dynamic_cast<OpenzlDuckLakeMultiFileReader *>(multi->multi_file_reader.get())) {
+		return;
+	}
+	bool any = false;
+	for (auto &file : multi->file_list->Files()) {
+		string archive_path;
+		idx_t chunk;
+		if (SplitChunkPath(file.path, archive_path, chunk)) {
+			any = true;
+			break;
+		}
+	}
+	if (any) {
+		multi->multi_file_reader = make_uniq<OpenzlDuckLakeMultiFileReader>(std::move(multi->multi_file_reader));
+	}
+}
+
+bool PlanWrites(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_DELETE:
+	case LogicalOperatorType::LOGICAL_UPDATE:
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+		return true;
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		if (PlanWrites(*child)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2081,17 +2597,20 @@ bool TryStatsAggregates(ClientContext &context, unique_ptr<LogicalOperator> &op)
 	return true;
 }
 
-void NativeScanRewrite(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+void NativeScanRewrite(ClientContext &context, unique_ptr<LogicalOperator> &op, bool read_only) {
 	if (TryStatsAggregates(context, op)) {
 		return;
 	}
 	for (auto &child : op->children) {
-		NativeScanRewrite(context, child);
+		NativeScanRewrite(context, child, read_only);
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
 	auto &get = op->Cast<LogicalGet>();
+	if (read_only) {
+		TryWrapDuckLakeScan(context, get);
+	}
 	auto bind = TryNativeBind(context, get);
 	if (!bind) {
 		return;
@@ -2107,7 +2626,7 @@ void OpenzlNativeScanOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 	    !enabled.GetValue<bool>()) {
 		return;
 	}
-	NativeScanRewrite(input.context, plan);
+	NativeScanRewrite(input.context, plan, !PlanWrites(*plan));
 }
 
 } // namespace
