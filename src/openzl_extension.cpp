@@ -1154,8 +1154,10 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 	// decodes dictionary-encoded strings several times faster than plain ones and keeps them as dictionary vectors,
 	// while OpenZL's parquet graph compresses plain numbers far better than dictionary indices. A small entry limit
 	// gets both: code-like columns (exchanges, conditions, symbols within a row group) take dictionaries, while
-	// high-cardinality columns such as prices exceed it and stay plain. -1 (default) = automatic: one entry per 120
-	// rows of a row group (1024 at the default 122880 rows); 0 = no dictionaries.
+	// high-cardinality columns such as prices exceed it and stay plain. -1 (default) = automatic: one entry per 30
+	// rows of a row group (4096 at the default 122880 rows); 0 = no dictionaries. Until v0.2.7 one per 120 (1024):
+	// on NYSE short-sale data, whose sizes run to ~1500 distinct values per row group, 4096 made numeric aggregates
+	// 1.4-2.5x faster for 3.4% more size; 8192 added size for no more speed.
 	bool automatic_dictionary = false;
 	int64_t row_group_rows = DEFAULT_ROW_GROUP_SIZE;
 	{
@@ -1185,7 +1187,7 @@ static unique_ptr<FunctionData> OpenzlCopyBind(ClientContext &context, CopyFunct
 			limit = 0;
 		}
 		if (limit == -1) {
-			limit = std::max<int64_t>(1, row_group_rows / 120);
+			limit = std::max<int64_t>(1, row_group_rows / 30);
 		}
 		if (result->container_version != 3 || !result->trained_compressor_path.empty()) {
 			limit = 0;
@@ -2057,7 +2059,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("openzl_dictionary_size_limit",
 	                          "COPY ... (FORMAT OPENZL), container version 3: low-cardinality columns keep parquet "
 	                          "dictionary pages up to this many entries (faster to read, often smaller). -1 (default) "
-	                          "= automatic (row group rows / 120); 0 = plain pages only, as in v0.1.0.",
+	                          "= automatic (row group rows / 30); 0 = plain pages only, as in v0.1.0.",
 	                          LogicalType::BIGINT, Value::BIGINT(-1));
 	config.AddExtensionOption("openzl_string_dictionary_size_limit",
 	                          "COPY ... (FORMAT OPENZL), container version 3 with the automatic dictionary limit: "

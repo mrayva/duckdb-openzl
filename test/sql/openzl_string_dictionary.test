@@ -6,15 +6,15 @@ require openzl
 
 require parquet
 
-# Mixed columns, in an interleaved order: strings (moderate cardinality: 3000 distinct values, above the automatic
-# limit of 1024 per 122880-row group), a BLOB, numbers, a struct, a list, NULLs.
+# Mixed columns, in an interleaved order: strings (moderate cardinality: 5000-6000 distinct values, above the automatic
+# limit of 4096 per 122880-row group), a BLOB, numbers, a struct, a list, NULLs.
 statement ok
 CREATE TABLE mix AS SELECT
     range AS id,
-    'name_' || (range % 3000) AS s,
-    (range % 3000) * 7 AS n,
-    CASE WHEN range % 11 = 0 THEN NULL ELSE 'city_' || (range % 2500) END AS s_null,
-    ('blob' || (range % 1500))::BLOB AS b,
+    'name_' || (range % 6000) AS s,
+    (range % 6000) * 7 AS n,
+    CASE WHEN range % 11 = 0 THEN NULL ELSE 'city_' || (range % 5000) END AS s_null,
+    ('blob' || (range % 5500))::BLOB AS b,
     (range % 4999) / 7.0 AS d,
     {'k': range % 50, 'v': 'tag_' || (range % 40)} AS st,
     [range % 5, range % 7] AS l
@@ -89,7 +89,7 @@ SELECT count(*) FROM read_openzl('{TEST_DIR}/sd_regular.zl');
 query II
 SELECT count(*), sum(n) FROM read_openzl('{TEST_DIR}/sd_batch.zl') WHERE s = 'name_42';
 ----
-100	29400
+50	14700
 
 query I
 SELECT count(*) FROM read_openzl('{TEST_DIR}/sd_batch.zl') WHERE id BETWEEN 1000 AND 1999 AND s_null IS NULL;
@@ -150,6 +150,17 @@ query I
 SELECT count(*) FROM (SELECT s, s_null FROM mix EXCEPT ALL SELECT * FROM read_openzl('{TEST_DIR}/sd_strings.zl'));
 ----
 0
+
+# Numeric columns: up to one entry per 30 rows of a row group (4096 at 122880) keep dictionary pages.
+statement ok
+COPY (SELECT range AS id, (range % 3000) * 7 AS n3k, (range % 6000) * 7 AS n6k FROM range(300000)) TO '{TEST_DIR}/sd_numeric_limit.zl' (FORMAT OPENZL);
+
+query II
+SELECT path_in_schema, bool_or(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('openzl://{TEST_DIR}/sd_numeric_limit.zl')
+WHERE path_in_schema IN ('n3k', 'n6k') GROUP BY 1 ORDER BY 1;
+----
+n3k	true
+n6k	false
 
 # No string columns: unchanged.
 statement ok

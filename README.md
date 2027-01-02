@@ -781,7 +781,7 @@ layout is unchanged, so v0.1.0 reads these archives.
 help -- but because DuckDB decodes plain-encoded strings about 6x slower than dictionary-encoded ones, and keeps the
 latter as dictionary vectors that `GROUP BY`, filters and `hash()` process once per distinct value. OpenZL's parquet graph
 only takes plain pages, so with container version 3 each column now chooses: the staged parquet gets a small dictionary
-limit (one entry per 120 rows of a row group: 1024 at the default 122880 rows), so code-like columns (exchanges,
+limit (one entry per 30 rows of a row group: 4096 at the default 122880 rows; one per 120 until v0.2.7), so code-like columns (exchanges,
 conditions, symbols within a row group) take dictionary pages and compress with OpenZL's serial graph, while
 high-cardinality columns such as prices exceed the limit, stay plain and keep the parquet graph -- which compresses plain
 numbers about 2x better than dictionary indices, the reason for not simply turning dictionaries on. Same typed NBBO day,
@@ -799,12 +799,32 @@ numbers about 2x better than dictionary indices, the reason for not simply turni
 
 A synthetic 6M-row TPC-H-style `lineitem` (random keys, prices and comments; low-cardinality flags, modes and discounts):
 full scan 0.46s -> 0.23s (zstd parquet 0.23s), 170.4MB -> 163.3MB, written faster (1.89s -> 1.48s). With small row groups
-the limit shrinks with them (17 entries for 2048-row groups): full scan 0.42s -> 0.23s, but +4% size there, from a
+the limit shrinks with them (17 entries for 2048-row groups at the old one-per-120 limit; 68 now): full scan 0.42s -> 0.23s, but +4% size there, from a
 dictionary page per tiny row group. `DICTIONARY_SIZE_LIMIT 0` (or the setting) writes plain pages only, as v0.1.0 did;
 an explicit number is the parquet writer's entry limit. Automatic mode stays plain for container versions 1 and 2, with a
 trained compressor, and when `FORMAT_VERSION` is pinned below 24 (the serial graph needs 24+). The archive layout is
 unchanged, so v0.1.0 reads these archives. `openzl://` writes of dictionary-encoded parquet now compress per column the
 same way (dictionary columns with the serial graph) instead of falling back to one generic frame.
+
+**A higher automatic limit for numeric columns** (after v0.2.7: one entry per 30 rows of a row group, 4096 at the default
+122880; was one per 120, 1024). Numeric columns just above 1024 distinct values per row group stayed plain, and summing
+or filtering them was the largest remaining gap to zstd parquet. On a 201M-row slice of NYSE short-sale data (TAQ SHO;
+`Size` and `Short Size` run to ~1460 distinct values per row group, `Price` ~11700), 12 cores, best of 3:
+
+| Query | threads | 1024 (v0.2.7) | 4096 (default) | 8192 | zstd-19 parquet |
+|---|---|---|---|---|---|
+| `sum("Short Size")` | 24 | 0.145s | **0.096s** | 0.097s | 0.094s |
+| `sum("Size") WHERE "Short Size" > 500` | 24 | 0.341s | **0.148s** | 0.147s | 0.148s |
+| `GROUP BY "Short Type"` | 24 | 0.200s | **0.140s** | 0.142s | 0.144s |
+| `WHERE "Time" BETWEEN ...` | 24 | 0.522s | **0.392s** | 0.390s | 0.271s |
+| all 9 columns hashed | 24 | 0.929s | **0.716s** | 0.702s | 0.555s |
+| `sum("Short Size")` | 4 | 0.325s | **0.159s** | 0.168s | 0.200s |
+| `sum("Size") WHERE "Short Size" > 500` | 4 | 0.459s | **0.185s** | 0.186s | 0.405s |
+| all 9 columns hashed | 4 | 0.953s | **0.890s** | 0.874s | 1.538s |
+| size | | 997.5MB | **1031.3MB** (+3.4%) | 1045.8MB | 1189.3MB |
+
+Prices stay plain at 4096. On a 3M-row NBBO sample the new limit added 0.5%. String columns keep their own automatic
+limit; an explicit `DICTIONARY_SIZE_LIMIT` still sets one limit for every column, strings included.
 
 **Their own dictionary limit for string columns** (after v0.2.0; `openzl_string_dictionary_size_limit` /
 `STRING_DICTIONARY_SIZE_LIMIT`, default automatic). Strings gain from dictionaries well past 1024 entries -- the NYSE
