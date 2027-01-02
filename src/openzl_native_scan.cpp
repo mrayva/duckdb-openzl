@@ -1944,7 +1944,9 @@ public:
 		if (!decided) {
 			decided = true;
 			native = TryNative(context);
-			if (!native) {
+			if (native) {
+				OpenzlCountNativeScanFile();
+			} else {
 				HandOver();
 			}
 		}

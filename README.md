@@ -1136,6 +1136,13 @@ you'll pack. Repacking the 32 files took 17s with `--workers 4`. Stock DuckLake 
 Every reader of such a DuckLake needs this extension loaded, and DuckLake itself only supports Parquet officially
 (duckdb/ducklake#1289). `COPY ... (FORMAT OPENZL)` also passes `FIELD_IDS` through to the parquet writer (see [COPY options](#copy-options)).
 
+**Native scans of DuckLake tables** (since v0.2.7). A DuckLake table whose data files are chunks of local archives
+(`CALL ducklake_add_data_files('lk', 't', 'openzl://<dir>/t.zl*')`) is read with the native scan, with DuckLake's deletes,
+row ids and file row numbers, and the same filter pushdown as `read_openzl`. Plans that write (DELETE, UPDATE, MERGE),
+remote archives, columns whose table type differs from the files' (after `ALTER COLUMN ... TYPE`), nested columns and
+multi-column filters go through `read_parquet`, as does everything with `SET openzl_native_scan = false`. `SELECT
+openzl_native_scan_files()` returns the process-wide count of DuckLake data files read with the native scan.
+
 ## Deliberately not yet implemented
 
 - **A Postgres extension** reusing `openzl_bridge.{hpp,cpp}` as-is.

@@ -128,6 +128,9 @@ public:
 uint64_t OpenzlDecompressedChunks();
 // Counts a frame decompressed outside the file system (the native scan's column frames).
 void OpenzlCountDecompressedFrame();
+// Process-wide count of files of multi-file scans (DuckLake tables) read with the native scan.
+uint64_t OpenzlNativeScanFiles();
+void OpenzlCountNativeScanFile();
 // Runs `task` on the remote fetch pool's threads, without waiting for it. `task` must not throw.
 void OpenzlSubmitFetch(std::function<void()> task);
 // The cross-query cache's LRU for objects other than chunks (the native scan's decompressed column frames): keeps

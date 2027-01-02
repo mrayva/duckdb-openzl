@@ -765,6 +765,13 @@ inline void OpenzlFallbackChunksFun(DataChunk &args, ExpressionState &state, Vec
 	ConstantVector::GetData<int64_t>(result)[0] = g_fallback_chunks.load();
 }
 
+// Process-wide count of files of multi-file scans (DuckLake tables) read with the native scan; the others went through
+// read_parquet. Cumulative, like openzl_decompressed_chunks.
+inline void OpenzlNativeScanFilesFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<int64_t>(result)[0] = static_cast<int64_t>(OpenzlNativeScanFiles());
+}
+
 // Process-wide count of archive chunks decompressed by openzl:// reads (stored-footer and cache hits excluded).
 inline void OpenzlDecompressedChunksFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -2020,6 +2027,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("openzl_fallback_chunks", {}, LogicalType::BIGINT, OpenzlFallbackChunksFun));
 	loader.RegisterFunction(
 	    ScalarFunction("openzl_decompressed_chunks", {}, LogicalType::BIGINT, OpenzlDecompressedChunksFun));
+	loader.RegisterFunction(
+	    ScalarFunction("openzl_native_scan_files", {}, LogicalType::BIGINT, OpenzlNativeScanFilesFun));
 	config.AddExtensionOption(
 	    "openzl_container_version",
 	    "Archive layout written by COPY ... (FORMAT OPENZL) and openzl:// writes: 3 (default) "
