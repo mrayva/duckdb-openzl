@@ -8,8 +8,8 @@ This repository is based on https://github.com/duckdb/extension-template.
 
 > **Download:** prebuilt extensions for DuckDB v2.0.1 (linux_amd64, linux_arm64, osx_arm64, windows_amd64_mingw) are
 > attached to each [release](https://github.com/mrayva/duckdb-openzl/releases); the latest is
-> [v0.2.6](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.2.6). Start DuckDB with `-unsigned`, then
-> `LOAD '/path/to/openzl.v0.2.6-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
+> [v0.2.7](https://github.com/mrayva/duckdb-openzl/releases/tag/v0.2.7). Start DuckDB with `-unsigned`, then
+> `LOAD '/path/to/openzl.v0.2.7-duckdb-v2.0.1-<platform>.duckdb_extension';` (keep the file name starting with `openzl.`).
 
 > **Branch `duckdb-2.0`** (the default branch): the DuckDB 2.x line, on DuckDB `v2.0.1` and OpenZL `dev` (`ecf4375`).
 > `main` stays on DuckDB 1.5.x (`v1.5.6`) and is maintenance-only: bug fixes and 1.5.x patch bumps, no new features.
