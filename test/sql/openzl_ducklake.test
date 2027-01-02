@@ -8,6 +8,9 @@ require parquet
 
 require ducklake
 
+# On Windows DuckLake takes the registered openzl:// paths for relative ones and prefixes the working directory
+require notwindows
+
 statement ok
 CREATE TABLE src AS SELECT i AS id, (i * 7) % 1000 AS k, 'sym' || (i % 50) AS s, (i * 0.5)::DOUBLE AS px,
     TIME '09:30:00' + to_microseconds(i * 1000) AS tm, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 97 END AS nn
