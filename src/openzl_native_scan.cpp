@@ -774,6 +774,10 @@ struct NativeScanLocal : public LocalTableFunctionState {
 	idx_t unit = DConstants::INVALID_INDEX; // current unit (its index is the batch index)
 	idx_t rg = 0;                           // current (or next) row group of the unit
 	bool claimed = false;                   // single_unit: `unit` was just handed out, not started
+	idx_t unit_end = 0;                     // single_unit: the claimed units are [unit, unit_end)
+	// single_unit, local archives: the claimed unit's frames, decompressed on the async pool by the reader's
+	// ScheduleIO tasks before the unit is scanned (null where a task failed: read here then).
+	std::map<uint64_t, std::shared_ptr<NativeMini>> preloaded;
 	bool rg_loaded = false;
 	uint64_t rg_rows = 0, offset = 0;
 	// The unit's decompressed column files, by mini index.
@@ -1252,6 +1256,15 @@ std::shared_ptr<const NativeMini> DecompressMini(NativeScanGlobal &global, Nativ
 		// Fetched (with the other frames LoadMinis asked for) and decompressed by the file system.
 		mini->external = file.archive->chunk_data[file.chunk]->TakeColumn(mini_index);
 	} else {
+		auto pre = local.preloaded.find(mini_index);
+		if (pre != local.preloaded.end() && pre->second) {
+			auto ready = std::move(pre->second);
+			local.preloaded.erase(pre);
+			if (local.spare.size() < local.spare_limit) {
+				local.spare.push_back(std::move(mini));
+			}
+			return ready;
+		}
 		if (global.ahead_workers_max) {
 			// Decompressed ahead (or under way: wait for it rather than do it twice)?
 			const auto key = std::make_pair(static_cast<idx_t>(&file - global.files.data()), mini_index);
@@ -1534,7 +1547,13 @@ bool NextRowGroup(ClientContext &context, const NativeScanBindData &bind, Native
 			global.FinishUnit(local.unit);
 		}
 		if (global.single_unit) {
-			return false; // the claimed unit is done: the reader hands out the next one
+			if (local.unit + 1 < local.unit_end) {
+				local.unit++;
+				local.rg = global.units[local.unit].rg_begin;
+				continue;
+			}
+			local.preloaded.clear();
+			return false; // the claimed units are done: the reader hands out the next ones
 		}
 		local.unit = global.next.fetch_add(1);
 		if (local.unit >= global.units.size()) {
@@ -1791,9 +1810,9 @@ const TableFunction &NativeScanFunctionDefinition() {
 class OpenzlNativeFileReader : public BaseFileReader {
 public:
 	OpenzlNativeFileReader(shared_ptr<BaseFileReader> delegate_p, shared_ptr<const NativeArchive> archive_p,
-	                       idx_t chunk_p)
+	                       idx_t chunk_p, idx_t jobs_p)
 	    : BaseFileReader(delegate_p->file), delegate(std::move(delegate_p)), archive(std::move(archive_p)),
-	      chunk(chunk_p) {
+	      chunk(chunk_p), jobs(jobs_p) {
 		file_list_idx = delegate->file_list_idx;
 		columns = delegate->columns;
 		column_name_index.Build(columns);
@@ -1841,7 +1860,33 @@ public:
 		if (!local) {
 			local = MakeNativeLocal(context, *bind, *global);
 		}
-		local->unit = next_unit++;
+		if (!claim_rows) {
+			idx_t file_rows = 0;
+			for (auto &unit : global->units) {
+				auto &rgs = global->files[unit.file].layout->row_groups;
+				for (idx_t rg = unit.rg_begin; rg < unit.rg_end; rg++) {
+					file_rows += rgs[rg].num_rows;
+				}
+			}
+			claim_rows = MaxValue<idx_t>(1, MinValue<idx_t>(kMaxClaimRows, (file_rows + jobs - 1) / jobs));
+			if (Preloading(context)) {
+				// A unit a job, each preloaded while earlier jobs are scanned (claims of many units preloaded as a
+				// whole measured slower: 0.89s against 0.72s), and with few threads the cost per job matters little.
+				claim_rows = 1;
+			}
+		}
+		const idx_t target = claim_rows;
+		local->unit = next_unit;
+		idx_t rows = 0;
+		do {
+			auto &u = global->units[next_unit];
+			auto &rgs = global->files[u.file].layout->row_groups;
+			for (idx_t rg = u.rg_begin; rg < u.rg_end; rg++) {
+				rows += rgs[rg].num_rows;
+			}
+			next_unit++;
+		} while (next_unit < global->units.size() && rows < target);
+		local->unit_end = next_unit;
 		local->rg = global->units[local->unit].rg_begin;
 		local->rg_loaded = false;
 		local->claimed = true;
@@ -1858,7 +1903,7 @@ public:
 		if (!native) {
 			return delegate->ScheduleIO(context, gstate, lstate);
 		}
-		return SourceResultType::HAVE_MORE_OUTPUT;
+		return PreloadUnit(context, lstate);
 	}
 	AsyncResult Scan(ClientContext &context, GlobalTableFunctionState &gstate, LocalTableFunctionState &lstate,
 	                 DataChunk &chunk) override {
@@ -1871,7 +1916,7 @@ public:
 			local = locals.at(&lstate).get();
 		}
 		NativeScanChunk(context, *bind, *global, *local, chunk);
-		// An empty chunk: the claimed unit is done.
+		// An empty chunk: the claimed units are done.
 		return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
 	}
 	void FinishFile(ClientContext &context, GlobalTableFunctionState &gstate) override {
@@ -1907,6 +1952,83 @@ public:
 	}
 
 private:
+	// Decompresses one column frame of a claimed unit on the async pool, into the local state's slot for it.
+	class FrameTask : public AsyncTask {
+	public:
+		FrameTask(const NativeScanGlobal &global_p, const NativeFile &file_p, uint64_t mini_p,
+		          std::shared_ptr<NativeMini> &slot_p)
+		    : global(global_p), file(file_p), mini(mini_p), slot(slot_p) {
+		}
+		void Execute() override {
+			try {
+				auto result = std::make_shared<NativeMini>();
+				string frame;
+				ReadLocalFrame(global, file, mini, frame, *result);
+				slot = std::move(result);
+			} catch (...) {
+				slot = nullptr; // the scan reads the frame itself (and reports the error)
+			}
+		}
+		idx_t GetIOSize() const override {
+			return file.layout->minis[mini].mini_size;
+		}
+
+	private:
+		const NativeScanGlobal &global;
+		const NativeFile &file;
+		uint64_t mini;
+		std::shared_ptr<NativeMini> &slot;
+	};
+
+	// The claimed unit's frames, decompressed by tasks for the async pool before the unit is scanned. The multi-file
+	// scan schedules the I/O of the jobs it claims ahead of the threads that scan them (across files), so a chunk's
+	// frames are decompressed while the scan's threads decode earlier ones -- as the native scan's ahead workers do.
+	// Only with few scan threads: measured on 12 cores (847M rows), preloading took narrow scans from 1.08s to 0.72s
+	// with 4 threads, but cost 20-80% with 8 or 24, where the scan's own threads already keep the cores busy.
+	static bool Preloading(ClientContext &context) {
+		const uint64_t threads = MaxValue<uint64_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
+		return threads * 3 <= std::thread::hardware_concurrency() / 2 && !OpenzlCacheEnabled();
+	}
+
+	AsyncResult PreloadUnit(ClientContext &context, LocalTableFunctionState &lstate) {
+		NativeScanLocal *local;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			local = locals.at(&lstate).get();
+		}
+		if (!Preloading(context)) {
+			return SourceResultType::HAVE_MORE_OUTPUT;
+		}
+		if (!local->claimed || local->unit >= global->units.size()) {
+			return SourceResultType::HAVE_MORE_OUTPUT;
+		}
+		auto &file = global->files[global->units[local->unit].file];
+		if (!file.layout || file.archive->remote) {
+			return SourceResultType::HAVE_MORE_OUTPUT;
+		}
+		std::set<uint64_t> frames;
+		const idx_t rg_begin = global->units[local->unit].rg_begin;
+		const idx_t rg_end = global->units[local->unit_end - 1].rg_end;
+		for (idx_t rg = rg_begin; rg < rg_end; rg++) {
+			if (RowGroupExcluded(context, *bind, *global, file, rg)) {
+				continue;
+			}
+			auto &group = file.layout->row_groups[rg];
+			for (auto col : global->column_ids) {
+				auto &column = group.columns[file.leaf_of_column[col]];
+				if (!AllNull(column, group.num_rows)) {
+					frames.insert(column.mini);
+				}
+			}
+		}
+		local->preloaded.clear();
+		vector<unique_ptr<AsyncTask>> tasks;
+		for (auto mini : frames) {
+			tasks.push_back(make_uniq<FrameTask>(*global, file, mini, local->preloaded[mini]));
+		}
+		return AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+	}
+
 	bool TryNative(ClientContext &context) {
 		if (archive->remote || chunk >= archive->chunks.size() || UseCastMap() || !expression_map.empty() ||
 		    !cast_map.empty() || (filters && filters->HasMultiColumnFilters())) {
@@ -2041,6 +2163,13 @@ private:
 	shared_ptr<BaseFileReader> delegate;
 	shared_ptr<const NativeArchive> archive;
 	idx_t chunk;
+	// The multi-file scan has a fixed cost per job it hands out (claim, scheduling, a thread handoff): with a job
+	// per row group (~123K rows), a narrow scan of 763 chunks took 0.60s against 0.29s for the native scan. So a job
+	// here claims consecutive units: `jobs` of them per file (the reader's share of the scan's parallelism), of at most
+	// kMaxClaimRows rows. Measured: 0.60s (a unit a job) / 0.41 (500K rows) / 0.38 (1M) / 0.34 (the whole file).
+	static constexpr idx_t kMaxClaimRows = 8000000;
+	idx_t jobs;
+	idx_t claim_rows = 0;
 	vector<column_t> virtual_ids;
 
 	std::mutex lock;
@@ -2059,6 +2188,21 @@ public:
 	explicit OpenzlDuckLakeMultiFileReader(unique_ptr<MultiFileReader> inner_p) : inner(std::move(inner_p)) {
 	}
 	unique_ptr<MultiFileReader> inner;
+	std::once_flag jobs_once;
+	idx_t jobs_per_file = 1;
+	// Jobs per file: enough for about 3 per scan thread over the scan's files.
+	idx_t JobsPerFile(ClientContext &context, const MultiFileBindData &bind_data) {
+		std::call_once(jobs_once, [&]() {
+			const idx_t target = 3 * MaxValue<idx_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
+			idx_t files = target;
+			if (bind_data.file_list) {
+				auto count = bind_data.file_list->GetFileCount(target);
+				files = MaxValue<idx_t>(1, count.count);
+			}
+			jobs_per_file = (target + files - 1) / files;
+		});
+		return jobs_per_file;
+	}
 
 	vector<OpenFileInfo> ParseFileList(const Value &input) override {
 		return inner->ParseFileList(input);
@@ -2166,7 +2310,8 @@ public:
 		if (!archive || archive->remote || chunk >= archive->chunks.size()) {
 			return reader;
 		}
-		return make_shared_ptr<OpenzlNativeFileReader>(std::move(reader), std::move(archive), chunk);
+		return make_shared_ptr<OpenzlNativeFileReader>(std::move(reader), std::move(archive), chunk,
+		                                               JobsPerFile(context, bind_data));
 	}
 	shared_ptr<BaseFileReader> CreateReader(ClientContext &context, const OpenFileInfo &file,
 	                                        BaseFileReaderOptions &options, const MultiFileOptions &file_options,
