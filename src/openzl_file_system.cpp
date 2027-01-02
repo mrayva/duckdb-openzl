@@ -315,6 +315,13 @@ uint64_t OpenzlDecompressedChunks() {
 void OpenzlCountDecompressedFrame() {
 	g_decompressed_chunks++;
 }
+static std::atomic<uint64_t> g_native_scan_files {0};
+uint64_t OpenzlNativeScanFiles() {
+	return g_native_scan_files.load();
+}
+void OpenzlCountNativeScanFile() {
+	g_native_scan_files++;
+}
 
 void OpenzlCacheTouch(const std::shared_ptr<const void> &object, uint64_t bytes) {
 	auto &lru = Lru();

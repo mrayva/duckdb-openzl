@@ -1,0 +1,222 @@
+# name: test/sql/openzl_ducklake.test
+# description: DuckLake tables whose data files are OpenZL chunks, read with the native scan and through read_parquet
+# group: [sql]
+
+require openzl
+
+require parquet
+
+require ducklake
+
+# On Windows DuckLake takes the registered openzl:// paths for relative ones and prefixes the working directory
+require notwindows
+
+statement ok
+CREATE TABLE src AS SELECT i AS id, (i * 7) % 1000 AS k, 'sym' || (i % 50) AS s, (i * 0.5)::DOUBLE AS px,
+    TIME '09:30:00' + to_microseconds(i * 1000) AS tm, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 97 END AS nn
+FROM range(300000) t(i);
+
+statement ok
+SET openzl_chunk_size_bytes = 1000000;
+
+statement ok
+COPY src TO '{TEST_DIR}/openzl_ducklake.zl' (FORMAT OPENZL, ROW_GROUP_SIZE 10000);
+
+statement ok
+RESET openzl_chunk_size_bytes;
+
+query I
+SELECT count(*) > 1 FROM glob('openzl://{TEST_DIR}/openzl_ducklake.zl*');
+----
+true
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/openzl_ducklake.ducklake' AS lake (DATA_PATH '{TEST_DIR}/openzl_ducklake_data/');
+
+statement ok
+CREATE TABLE lake.t (id BIGINT, k BIGINT, s VARCHAR, px DOUBLE, tm TIME, nn BIGINT);
+
+statement ok
+CALL ducklake_add_data_files('lake', 't', 'openzl://{TEST_DIR}/openzl_ducklake.zl*');
+
+# results through read_parquet, for the queries the source table can't answer (file row numbers, file names)
+statement ok
+SET openzl_native_scan = false;
+
+statement ok
+CREATE TABLE ref_virtual AS SELECT
+    (SELECT sum(hash(file_row_number, id)) FROM lake.t WHERE k < 20) AS frn,
+    (SELECT sum(hash(filename, id)) FROM lake.t WHERE id < 50000) AS fname;
+
+statement ok
+RESET openzl_native_scan;
+
+# the native scan reads the table's files
+statement ok
+CREATE TABLE before_native AS SELECT openzl_native_scan_files() AS n;
+
+query I
+SELECT sum(id) = (SELECT sum(id) FROM src) FROM lake.t;
+----
+true
+
+query I
+SELECT openzl_native_scan_files() - (SELECT n FROM before_native) = (SELECT count(*) FROM glob('openzl://{TEST_DIR}/openzl_ducklake.zl*'));
+----
+true
+
+# ... and not with the native scan turned off
+statement ok
+SET openzl_native_scan = false;
+
+statement ok
+CREATE OR REPLACE TABLE before_native AS SELECT openzl_native_scan_files() AS n;
+
+query I
+SELECT sum(id) = (SELECT sum(id) FROM src) FROM lake.t;
+----
+true
+
+query I
+SELECT openzl_native_scan_files() - (SELECT n FROM before_native);
+----
+0
+
+statement ok
+RESET openzl_native_scan;
+
+foreach native true false
+
+foreach threads 1 4 8
+
+statement ok
+SET openzl_native_scan = ${native};
+
+statement ok
+SET threads = ${threads};
+
+query I
+SELECT (SELECT (count(*), sum(id), sum(nn), count(nn), min(tm), max(tm), sum(px)) FROM lake.t)
+     = (SELECT (count(*), sum(id), sum(nn), count(nn), min(tm), max(tm), sum(px)) FROM src);
+----
+true
+
+query I
+SELECT (SELECT sum(hash(id, k, s, px, tm, nn)) FROM lake.t) = (SELECT sum(hash(id, k, s, px, tm, nn)) FROM src);
+----
+true
+
+query I
+SELECT (SELECT sum(hash(id, s)) FROM lake.t WHERE k = 7) = (SELECT sum(hash(id, s)) FROM src WHERE k = 7);
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(id)) FROM lake.t WHERE tm BETWEEN TIME '09:31:00' AND TIME '09:32:30')
+     = (SELECT (count(*), sum(id)) FROM src WHERE tm BETWEEN TIME '09:31:00' AND TIME '09:32:30');
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(id))) FROM lake.t WHERE s = 'sym3' AND nn IS NULL)
+     = (SELECT (count(*), sum(hash(id))) FROM src WHERE s = 'sym3' AND nn IS NULL);
+----
+true
+
+# row ids continue across the chunks, in the order they were added
+query I
+SELECT count(*) FROM lake.t WHERE rowid <> id;
+----
+0
+
+query III
+SELECT id, s, rowid FROM lake.t WHERE id IN (5, 123456, 299999) ORDER BY id;
+----
+5	sym5	5
+123456	sym6	123456
+299999	sym49	299999
+
+query I
+SELECT (SELECT sum(hash(file_row_number, id)) FROM lake.t WHERE k < 20) = (SELECT frn FROM ref_virtual);
+----
+true
+
+query I
+SELECT (SELECT sum(hash(filename, id)) FROM lake.t WHERE id < 50000) = (SELECT fname FROM ref_virtual);
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET threads;
+
+statement ok
+RESET openzl_native_scan;
+
+# a plan that writes reads through read_parquet (DuckLake's delete needs its own reader); later reads apply the deletes
+statement ok
+DELETE FROM lake.t WHERE id % 1000 = 5;
+
+statement ok
+DELETE FROM src WHERE id % 1000 = 5;
+
+statement ok
+CREATE OR REPLACE TABLE before_native AS SELECT openzl_native_scan_files() AS n;
+
+query I
+SELECT (SELECT (count(*), sum(hash(id, k, s, px, tm, nn))) FROM lake.t) = (SELECT (count(*), sum(hash(id, k, s, px, tm, nn))) FROM src);
+----
+true
+
+query I
+SELECT openzl_native_scan_files() - (SELECT n FROM before_native) > 0;
+----
+true
+
+query I
+SELECT count(*) FROM lake.t WHERE rowid <> id;
+----
+0
+
+# a column whose table type differs from the files' type, a column the files don't have, rows in DuckLake's own files
+statement ok
+ALTER TABLE lake.t ALTER k TYPE HUGEINT;
+
+statement ok
+ALTER TABLE lake.t ADD COLUMN extra VARCHAR;
+
+statement ok
+INSERT INTO lake.t SELECT i, i % 1000, 'new', 0.5, TIME '10:00:00', NULL, 'x' FROM range(300000, 300100) t(i);
+
+statement ok
+INSERT INTO src SELECT i, i % 1000, 'new', 0.5, TIME '10:00:00', NULL FROM range(300000, 300100) t(i);
+
+foreach native true false
+
+statement ok
+SET openzl_native_scan = ${native};
+
+query I
+SELECT (SELECT (count(*), sum(hash(id, k, s, px, tm, nn))) FROM lake.t) = (SELECT (count(*), sum(hash(id, k, s, px, tm, nn))) FROM src);
+----
+true
+
+query I
+SELECT (SELECT (sum(k), count(*)) FROM lake.t WHERE k > 500) = (SELECT (sum(k::HUGEINT), count(*)) FROM src WHERE k > 500);
+----
+true
+
+query II
+SELECT count(extra), count(*) FILTER (WHERE extra IS NULL) FROM lake.t;
+----
+100	299700
+
+query I
+SELECT (SELECT (count(*), sum(nn)) FROM lake.t WHERE nn > 90) = (SELECT (count(*), sum(nn)) FROM src WHERE nn > 90);
+----
+true
+
+endloop
